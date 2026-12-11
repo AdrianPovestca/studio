@@ -1986,3 +1986,686 @@ button:disabled {
     line-height: 1.6;
   }
 }
+
+/* =========================================
+   PIANO SAMPLER — STUDIO UI
+========================================= */
+
+.piano-sampler {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  margin-top: 4px;
+  color: var(--text);
+}
+
+/* HEADER */
+
+.piano-sampler-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+  padding: 3px 2px;
+}
+
+.piano-sampler-heading-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+.piano-sampler-heading-icon {
+  width: 43px;
+  height: 43px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  color: #d8dddd;
+  background: linear-gradient(145deg, #303638, #202426);
+  border: 1px solid #41484b;
+  border-radius: 9px;
+}
+
+.piano-sampler .eyebrow {
+  margin-bottom: 6px;
+  color: #959da0;
+  font-size: 8px;
+  letter-spacing: 1.7px;
+}
+
+.piano-sampler-heading h3 {
+  margin: 0;
+  color: #eceeee;
+  font-family: Manrope, sans-serif;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -.35px;
+}
+
+.piano-sampler-heading p {
+  margin: 6px 0 0;
+  color: #92999c;
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.piano-sampler-count {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  color: #abb2b4;
+  background: #202426;
+  border: 1px solid #373e41;
+  border-radius: 6px;
+  font-size: 10px;
+}
+
+.piano-sampler-count strong {
+  color: #f0f2f2;
+  font-size: 13px;
+}
+
+.piano-sampler-count span {
+  color: #899195;
+}
+
+/* MAIN PANELS */
+
+.piano-sampler-panel {
+  min-width: 0;
+  padding: 19px;
+  background: linear-gradient(145deg, #1c1f21, #181a1c);
+  border: 1px solid #303538;
+  border-radius: 9px;
+  box-shadow: 0 5px 18px rgba(0, 0, 0, .10);
+}
+
+.piano-sampler-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 17px;
+}
+
+.piano-sampler-section-heading > div {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #c8cecf;
+}
+
+.piano-sampler-section-heading strong {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.piano-sampler-section-heading > span {
+  color: #747e82;
+  font-size: 8px;
+  letter-spacing: 1px;
+}
+
+/* IMPORT TOOLBAR */
+
+.piano-sampler-toolbar {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.piano-sampler-control {
+  min-width: 145px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.piano-sampler-control label {
+  color: #929a9d;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.piano-sampler-control select {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  color: #dce0e1;
+  background: #111416;
+  border: 1px solid #3b4346;
+  border-radius: 6px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.piano-sampler-control select:hover {
+  border-color: #626c70;
+}
+
+.piano-sampler-checkbox {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #a7afb1;
+  font-size: 9px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.piano-sampler-checkbox input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: #c5cbcc;
+  cursor: pointer;
+}
+
+.piano-sampler-import {
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 15px;
+  color: #151819;
+  background: #d4d8d8;
+  border: 1px solid #e4e7e7;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  transition: background .15s, transform .15s;
+  white-space: nowrap;
+}
+
+.piano-sampler-import:hover:not(:disabled) {
+  background: #f0f2f2;
+  transform: translateY(-1px);
+}
+
+.piano-sampler-import:disabled {
+  opacity: .55;
+  cursor: wait;
+}
+
+/* INSTRUMENT CONTROLS */
+
+.piano-sampler-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  margin-top: 19px;
+  padding-top: 17px;
+  border-top: 1px solid #2d3336;
+}
+
+.piano-sampler-option {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.piano-sampler-option-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #929b9e;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: .8px;
+}
+
+.piano-sampler-option-top strong {
+  color: #d6dbdc;
+  font-size: 9px;
+  letter-spacing: 0;
+}
+
+.piano-sampler-option input[type="range"] {
+  width: 100%;
+  height: 17px;
+  margin: 0;
+  accent-color: #cbd0d1;
+  cursor: pointer;
+}
+
+.piano-sampler-sustain {
+  width: fit-content;
+  min-width: 68px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 10px;
+  color: #aab2b4;
+  background: #252b2e;
+  border: 1px solid #424a4e;
+  border-radius: 5px;
+  font-size: 9px;
+  transition: all .15s;
+}
+
+.piano-sampler-sustain:hover {
+  background: #30383b;
+}
+
+.piano-sampler-sustain.active {
+  color: #f0f3f3;
+  background: #394346;
+  border-color: #727f83;
+}
+
+/* SAMPLE LIBRARY */
+
+.piano-sampler-sample-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 16px;
+  border-top: 1px solid #2b3235;
+}
+
+.piano-sample-row {
+  min-height: 49px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 8px 4px;
+  border-bottom: 1px solid #292f32;
+  transition: background .15s;
+}
+
+.piano-sample-row:hover {
+  background: rgba(255, 255, 255, .018);
+}
+
+.piano-sample-icon {
+  width: 31px;
+  height: 31px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  color: #b8c0c2;
+  background: #282e31;
+  border: 1px solid #41494d;
+  border-radius: 6px;
+}
+
+.piano-sample-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.piano-sample-info strong {
+  overflow: hidden;
+  color: #e0e4e5;
+  font-size: 10px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.piano-sample-info span {
+  color: #899296;
+  font-size: 9px;
+}
+
+.piano-sample-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.piano-sample-action {
+  width: 30px;
+  height: 30px;
+  display: inline-grid;
+  place-items: center;
+  color: #aab3b5;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  transition: all .15s;
+}
+
+.piano-sample-action:hover {
+  color: #f2f4f4;
+  background: #30383b;
+  border-color: #465054;
+}
+
+.piano-sample-action.danger:hover {
+  color: #e0aaa5;
+  background: #302523;
+  border-color: #5b3c38;
+}
+
+.piano-sampler-empty {
+  padding: 16px 5px;
+  color: #858f93;
+  font-size: 10px;
+  line-height: 1.7;
+}
+
+.piano-sampler-storage {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 13px;
+  color: #828c90;
+  font-size: 9px;
+  line-height: 1.6;
+}
+
+/* KEYBOARD HEADER */
+
+.piano-keyboard-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 13px;
+}
+
+.piano-keyboard-hints {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: #879195;
+  font-size: 9px;
+}
+
+.piano-keyboard-hints span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.piano-keyboard-hints strong {
+  color: #c8cecf;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 1px;
+}
+
+/* 88-KEY PIANO */
+
+.piano-keyboard-viewport {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 12px 10px 16px;
+  background: #111416;
+  border: 1px solid #30383b;
+  border-radius: 7px;
+  scrollbar-width: thin;
+  scrollbar-color: #4b5559 #1b2022;
+  overscroll-behavior-x: contain;
+}
+
+.piano-keyboard-viewport::-webkit-scrollbar {
+  height: 7px;
+}
+
+.piano-keyboard-viewport::-webkit-scrollbar-track {
+  background: #1b2022;
+  border-radius: 10px;
+}
+
+.piano-keyboard-viewport::-webkit-scrollbar-thumb {
+  background: #465054;
+  border-radius: 10px;
+}
+
+.piano-keyboard-viewport::-webkit-scrollbar-thumb:hover {
+  background: #697579;
+}
+
+.piano-keyboard-inner {
+  position: relative;
+  height: 168px;
+  min-width: max-content;
+  margin: 0 auto;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.piano-white-key,
+.piano-black-key {
+  position: absolute;
+  top: 0;
+  display: block;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  touch-action: none;
+  outline: none;
+}
+
+.piano-white-key {
+  z-index: 1;
+  height: 158px;
+  border: 1px solid #b8bec0;
+  border-top: 0;
+  border-radius: 0 0 5px 5px;
+  background: linear-gradient(
+    180deg,
+    #f4f5f4 0%,
+    #e5e8e7 80%,
+    #d3d8d7 100%
+  );
+  box-shadow: inset 0 -3px 0 rgba(0, 0, 0, .07);
+  color: #353b3d;
+  transition: background .1s, transform .1s;
+}
+
+.piano-white-key:hover {
+  background: linear-gradient(
+    180deg,
+    #ffffff 0%,
+    #e8ebea 100%
+  );
+}
+
+.piano-white-key.pressed {
+  background: linear-gradient(
+    180deg,
+    #c4cccd 0%,
+    #aeb9bb 100%
+  );
+  transform: translateY(2px);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, .08);
+}
+
+.piano-black-key {
+  z-index: 2;
+  height: 98px;
+  border: 1px solid #060708;
+  border-top: 1px solid #596164;
+  border-radius: 0 0 5px 5px;
+  background: linear-gradient(
+    180deg,
+    #424a4d 0%,
+    #242a2d 20%,
+    #080a0b 100%
+  );
+  box-shadow:
+    0 4px 5px rgba(0, 0, 0, .35),
+    inset 0 1px 0 rgba(255, 255, 255, .08);
+  color: #d2d7d8;
+  transition: background .1s, transform .1s;
+}
+
+.piano-black-key:hover {
+  background: linear-gradient(
+    180deg,
+    #596367 0%,
+    #252c2f 100%
+  );
+}
+
+.piano-black-key.pressed {
+  background: linear-gradient(
+    180deg,
+    #758184 0%,
+    #30393c 100%
+  );
+  transform: translateY(2px);
+}
+
+.piano-key-label {
+  position: absolute;
+  right: 0;
+  bottom: 8px;
+  left: 0;
+  color: #646e71;
+  font-size: 8px;
+  font-weight: 700;
+  text-align: center;
+  pointer-events: none;
+}
+
+.piano-black-key .piano-key-label {
+  bottom: 6px;
+  color: #aab3b6;
+  font-size: 7px;
+}
+
+.piano-sampler-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 11px;
+  color: #899397;
+  font-size: 9px;
+  line-height: 1.6;
+}
+
+.piano-sampler-footer svg {
+  flex-shrink: 0;
+}
+
+/* FEEDBACK */
+
+.piano-sampler-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.piano-sampler-message,
+.piano-sampler-error {
+  padding: 11px 13px;
+  border-radius: 6px;
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.piano-sampler-message {
+  color: #d2d8d9;
+  background: #22292b;
+  border: 1px solid #3c4649;
+}
+
+.piano-sampler-error {
+  color: #dfb9b5;
+  background: #2a2221;
+  border: 1px solid #62504d;
+}
+
+/* RESPONSIVE */
+
+@media (max-width: 760px) {
+  .piano-sampler-panel {
+    padding: 13px;
+  }
+
+  .piano-sampler-heading {
+    align-items: flex-start;
+  }
+
+  .piano-sampler-heading-icon {
+    width: 37px;
+    height: 37px;
+  }
+
+  .piano-sampler-count {
+    padding: 7px 8px;
+  }
+
+  .piano-sampler-toolbar {
+    align-items: stretch;
+  }
+
+  .piano-sampler-control {
+    min-width: calc(50% - 7px);
+    flex: 1;
+  }
+
+  .piano-sampler-checkbox {
+    flex: 1 1 100%;
+    min-height: 27px;
+  }
+
+  .piano-sampler-import {
+    width: 100%;
+  }
+
+  .piano-sampler-options {
+    grid-template-columns: 1fr;
+    gap: 15px;
+  }
+
+  .piano-sampler-option {
+    gap: 5px;
+  }
+
+  .piano-keyboard-top {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .piano-keyboard-hints {
+    gap: 8px;
+  }
+}
+
+@media (max-width: 430px) {
+  .piano-sampler-heading p {
+    max-width: 230px;
+  }
+
+  .piano-sampler-heading h3 {
+    font-size: 15px;
+  }
+
+  .piano-sampler-count {
+    gap: 5px;
+    font-size: 8px;
+  }
+
+  .piano-sampler-control {
+    min-width: 100%;
+  }
+
+  .piano-sampler-section-heading > span {
+    font-size: 7px;
+  }
+}

@@ -1,4 +1,5 @@
 
+import PianoSampler from "./PianoSampler";
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 
@@ -800,6 +801,7 @@ export default function AudioLab({ initialBpm }: Props) {
 
       <div className="audio-lab-footer">
         <AudioWaveform size={15} />
+        <PianoSampler />
 
         <span>
           Sample playback · Velocity layers · Round-robin ·
