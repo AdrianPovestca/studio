@@ -25,6 +25,15 @@ import type {
   PianoVelocityLayer
 } from "../audio/PianoEngine";
 
+import {
+  readProjectPianoSettings,
+  saveProjectPianoSettings
+} from "../audio/ProjectSession";
+
+type Props = {
+  projectId: string;
+};
+
 const WHITE_KEY_WIDTH = 25;
 const BLACK_KEY_WIDTH = 16;
 
@@ -131,7 +140,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
   );
 }
 
-export default function PianoSampler() {
+export default function PianoSampler({ projectId }: Props) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeTokensRef = useRef<Map<string, number>>(
@@ -146,16 +155,34 @@ export default function PianoSampler() {
   const [loadingSamples, setLoadingSamples] = useState(true);
   const [importing, setImporting] = useState(false);
 
-  const [rootMidi, setRootMidi] = useState(60);
+  const [initialSettings] = useState(() =>
+    readProjectPianoSettings(projectId)
+  );
+
+  const [rootMidi, setRootMidi] = useState(
+    initialSettings.rootMidi
+  );
 
   const [velocityLayer, setVelocityLayer] =
-    useState<PianoVelocityLayer>("full");
+    useState<PianoVelocityLayer>(
+      initialSettings.velocityLayer
+    );
 
-  const [autoDetectNote, setAutoDetectNote] = useState(true);
-  const [keyboardOctave, setKeyboardOctave] = useState(3);
+  const [autoDetectNote, setAutoDetectNote] = useState(
+    initialSettings.autoDetectNote
+  );
 
-  const [release, setRelease] = useState(0.65);
-  const [volume, setVolume] = useState(0.82);
+  const [keyboardOctave, setKeyboardOctave] = useState(
+    initialSettings.keyboardOctave
+  );
+
+  const [release, setRelease] = useState(
+    initialSettings.release
+  );
+
+  const [volume, setVolume] = useState(
+    initialSettings.volume
+  );
 
   const [sustainEnabled, setSustainEnabled] = useState(false);
 
@@ -181,6 +208,27 @@ export default function PianoSampler() {
       ),
     []
   );
+
+  // Automatically save this project's piano settings.
+
+  useEffect(() => {
+    saveProjectPianoSettings(projectId, {
+      rootMidi,
+      velocityLayer,
+      autoDetectNote,
+      keyboardOctave,
+      release,
+      volume
+    });
+  }, [
+    projectId,
+    rootMidi,
+    velocityLayer,
+    autoDetectNote,
+    keyboardOctave,
+    release,
+    volume
+  ]);
 
   // Load saved piano samples.
 

@@ -1,4 +1,3 @@
-
 import PianoSampler from "./PianoSampler";
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
@@ -37,8 +36,15 @@ import type {
   VelocityRangeId
 } from "../audio/SampleEngine";
 
+import {
+  readProjectAudioSession,
+  saveProjectAudioSession
+} from "../audio/ProjectSession";
+
 type Props = {
+  projectId: string;
   initialBpm: number;
+  onBpmChange: (projectId: string, bpm: number) => void;
 };
 
 const lanes: {
@@ -95,12 +101,28 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export default function AudioLab({ initialBpm }: Props) {
-  const [bpm, setBpm] = useState(initialBpm);
+export default function AudioLab({
+  projectId,
+  initialBpm,
+  onBpmChange
+}: Props) {
+  const [initialSession] = useState(() =>
+    readProjectAudioSession(
+      projectId,
+      initialBpm,
+      createInitialPattern()
+    )
+  );
+
+  const [bpm, setBpm] = useState(initialSession.bpm);
 
   const [pattern, setPattern] = useState<DrumPattern>(
-    createInitialPattern
+    initialSession.pattern
   );
+
+  const [rangeByLane, setRangeByLane] = useState<
+    Record<DrumLane, VelocityRangeId>
+  >(initialSession.rangeByLane);
 
   const [playing, setPlaying] = useState(false);
 
@@ -114,14 +136,6 @@ export default function AudioLab({ initialBpm }: Props) {
 
   const [importingLane, setImportingLane] =
     useState<DrumLane | null>(null);
-
-  const [rangeByLane, setRangeByLane] = useState<
-    Record<DrumLane, VelocityRangeId>
-  >({
-    kick: "full",
-    snare: "full",
-    hat: "full"
-  });
 
   const [message, setMessage] = useState("");
 
@@ -162,18 +176,33 @@ export default function AudioLab({ initialBpm }: Props) {
     };
   }, []);
 
-  // Keep the initial project tempo in sync.
+  // Apply the restored project tempo.
 
   useEffect(() => {
-    setBpm(initialBpm);
-    audioEngine.setBpm(initialBpm);
-  }, [initialBpm]);
+    audioEngine.setBpm(bpm);
+  }, [bpm]);
 
-  // Send pattern changes to the audio engine.
+  // Keep the audio engine synchronized with the pattern.
 
   useEffect(() => {
     audioEngine.setPattern(pattern);
   }, [pattern]);
+
+  // Automatically save this project's audio session.
+
+  useEffect(() => {
+    saveProjectAudioSession(projectId, {
+      bpm,
+      pattern,
+      rangeByLane
+    });
+  }, [projectId, bpm, pattern, rangeByLane]);
+
+  // Keep the project card and workspace tempo synchronized.
+
+  useEffect(() => {
+    onBpmChange(projectId, bpm);
+  }, [projectId, bpm, onBpmChange]);
 
   function toggleStep(
     lane: DrumLane,
@@ -797,11 +826,14 @@ export default function AudioLab({ initialBpm }: Props) {
 
       </div>
 
+      {/* PIANO SAMPLER */}
+
+      <PianoSampler projectId={projectId} />
+
       {/* FOOTER */}
 
       <div className="audio-lab-footer">
         <AudioWaveform size={15} />
-        <PianoSampler />
 
         <span>
           Sample playback · Velocity layers · Round-robin ·

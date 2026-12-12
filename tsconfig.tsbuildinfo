@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/main.tsx","./src/audio/AudioEngine.ts","./src/audio/PianoEngine.ts","./src/audio/ProjectSession.ts","./src/audio/SampleEngine.ts","./src/components/AudioLab.tsx","./src/components/PianoSampler.tsx","./src/components/ProjectWorkspace.tsx","./vite.config.ts"],"version":"5.9.3"}
