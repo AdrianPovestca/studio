@@ -17,6 +17,10 @@ export type ProjectPianoSettings = {
   volume: number;
 };
 
+export type ProjectMixerSettings = {
+  masterVolume: number;
+};
+
 const DEFAULT_RANGES: Record<DrumLane, VelocityRangeId> = {
   kick: "full",
   snare: "full",
@@ -32,6 +36,10 @@ const DEFAULT_PIANO_SETTINGS: ProjectPianoSettings = {
   volume: 0.82,
 };
 
+const DEFAULT_MIXER_SETTINGS: ProjectMixerSettings = {
+  masterVolume: 100,
+};
+
 const RANGE_IDS: VelocityRangeId[] = [
   "full",
   "soft",
@@ -45,6 +53,10 @@ function audioStorageKey(projectId: string): string {
 
 function pianoStorageKey(projectId: string): string {
   return `studio-project-piano:${projectId}`;
+}
+
+function mixerStorageKey(projectId: string): string {
+  return `studio-project-mixer:${projectId}`;
 }
 
 function isDrumPattern(value: unknown): value is DrumPattern {
@@ -216,5 +228,57 @@ export function saveProjectPianoSettings(
     );
   } catch (error) {
     console.error("Could not save project piano settings:", error);
+  }
+}
+
+export function readProjectMixerSettings(
+  projectId: string,
+): ProjectMixerSettings {
+  try {
+    const raw = localStorage.getItem(mixerStorageKey(projectId));
+
+    if (!raw) {
+      return { ...DEFAULT_MIXER_SETTINGS };
+    }
+
+    const saved = JSON.parse(raw) as Partial<ProjectMixerSettings>;
+    const masterVolume = saved.masterVolume;
+
+    return {
+      masterVolume:
+        typeof masterVolume === "number" &&
+        Number.isFinite(masterVolume) &&
+        masterVolume >= 0 &&
+        masterVolume <= 100
+          ? masterVolume
+          : DEFAULT_MIXER_SETTINGS.masterVolume,
+    };
+  } catch (error) {
+    console.error("Could not read project mixer settings:", error);
+    return { ...DEFAULT_MIXER_SETTINGS };
+  }
+}
+
+export function saveProjectMixerSettings(
+  projectId: string,
+  settings: ProjectMixerSettings,
+): void {
+  const masterVolume = Math.max(
+    0,
+    Math.min(
+      100,
+      Number.isFinite(settings.masterVolume)
+        ? settings.masterVolume
+        : DEFAULT_MIXER_SETTINGS.masterVolume,
+    ),
+  );
+
+  try {
+    localStorage.setItem(
+      mixerStorageKey(projectId),
+      JSON.stringify({ masterVolume }),
+    );
+  } catch (error) {
+    console.error("Could not save project mixer settings:", error);
   }
 }

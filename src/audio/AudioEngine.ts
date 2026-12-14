@@ -1,4 +1,3 @@
-
 import * as Tone from "tone";
 
 import {
@@ -9,25 +8,72 @@ import {
   type AudioSampleAsset
 } from "./SampleEngine";
 
+import {
+  getMasterLimiter,
+  setMasterVolume as setMasterOutputVolume
+} from "./AudioMaster";
+
 export type { DrumLane } from "./SampleEngine";
 
 export type DrumPattern = Record<DrumLane, boolean[]>;
 
+export type TransportState =
+  | "started"
+  | "paused"
+  | "stopped";
+
+export interface TransportPosition {
+  bar: number;
+  beat: number;
+  sixteenth: number;
+}
+
+export type ScheduledEventId = number;
+
+export interface ArrangementTrackSettings {
+  id: string;
+  muted: boolean;
+  solo: boolean;
+  volume: number;
+  pan: number;
+}
+
+export interface ArrangementAudioClip {
+  id: string;
+  trackId: string;
+  startBar: number;
+  lengthBars: number;
+  buffer?: AudioBuffer;
+  pattern?: DrumPattern;
+}
+
+interface ArrangementDrumVoices {
+  kick: Tone.MembraneSynth;
+  snare: Tone.NoiseSynth;
+  hat: Tone.NoiseSynth;
+  hatFilter: Tone.Filter;
+}
+
+function clampBpm(value: number): number {
+  return Math.max(40, Math.min(240, Math.round(value)));
+}
+
+function clampBar(value: number): number {
+  return Math.max(0, Math.floor(value));
+}
+
 export function createInitialPattern(): DrumPattern {
   return {
-    kick: Array.from(
-      { length: 16 },
-      (_, i) => [0, 8].includes(i)
+    kick: Array.from({ length: 16 }, (_, i) =>
+      [0, 8].includes(i)
     ),
 
-    snare: Array.from(
-      { length: 16 },
-      (_, i) => [4, 12].includes(i)
+    snare: Array.from({ length: 16 }, (_, i) =>
+      [4, 12].includes(i)
     ),
 
-    hat: Array.from(
-      { length: 16 },
-      (_, i) => i % 2 === 0
+    hat: Array.from({ length: 16 }, (_, i) =>
+      i % 2 === 0
     )
   };
 }
@@ -35,8 +81,12 @@ export function createInitialPattern(): DrumPattern {
 class AudioEngine {
   private initialized = false;
 
+  private initializationPromise: Promise<void> | null = null;
+
   private kick: Tone.MembraneSynth | null = null;
+
   private snare: Tone.NoiseSynth | null = null;
+
   private hat: Tone.NoiseSynth | null = null;
 
   private hatFilter: Tone.Filter | null = null;
@@ -45,15 +95,59 @@ class AudioEngine {
 
   private limiter: Tone.Limiter | null = null;
 
-  private scheduleId: number | null = null;
-
-  private currentStep = 0;
-
   private bpm = 120;
 
   private pattern: DrumPattern = createInitialPattern();
 
-  private onStep: ((step: number) => void) | null = null;
+  // Beat Lab scheduler
+
+  private beatScheduleId: number | null = null;
+
+  private beatRunId = 0;
+
+  private beatCurrentStep = 0;
+
+  private beatOnStep: ((step: number) => void) | null = null;
+
+  private beatOwnsTransport = false;
+
+  // Arrangement scheduler
+
+  private arrangementRunId = 0;
+
+  private arrangementEventIds: number[] = [];
+
+  private arrangementPlayers: Tone.Player[] = [];
+
+  private arrangementTrackOutputs = new Map<
+    string,
+    Tone.Gain
+  >();
+
+  private arrangementTrackPanners = new Map<
+    string,
+    Tone.Panner
+  >();
+
+  private arrangementDrumVoices = new Map<
+    string,
+    ArrangementDrumVoices
+  >();
+
+  private arrangementOnEnded: (() => void) | null = null;
+
+  private arrangementBufferCache = new Map<
+    string,
+    AudioBuffer
+  >();
+
+  private get transport() {
+    return Tone.getTransport();
+  }
+
+  // --------------------------------------------------
+  // INITIALIZATION
+  // --------------------------------------------------
 
   async initialize(): Promise<void> {
     await Tone.start();
@@ -62,11 +156,24 @@ class AudioEngine {
       return;
     }
 
-    // MASTER OUTPUT
+    if (!this.initializationPromise) {
+      this.initializationPromise = this.initializeInternal();
+    }
 
-    this.limiter = new Tone.Limiter(-1).toDestination();
+    try {
+      await this.initializationPromise;
+    } finally {
+      this.initializationPromise = null;
+    }
+  }
 
-    // KICK FALLBACK
+  private async initializeInternal(): Promise<void> {
+    // Shared master output.
+    // PianoEngine uses this exact same limiter.
+
+    this.limiter = getMasterLimiter();
+
+    // KICK
 
     this.kick = new Tone.MembraneSynth({
       pitchDecay: 0.035,
@@ -83,7 +190,7 @@ class AudioEngine {
     this.kick.volume.value = -8;
     this.kick.connect(this.limiter);
 
-    // SNARE FALLBACK
+    // SNARE
 
     this.snare = new Tone.NoiseSynth({
       noise: {
@@ -101,7 +208,7 @@ class AudioEngine {
     this.snare.volume.value = -15;
     this.snare.connect(this.limiter);
 
-    // HI-HAT FALLBACK
+    // HI-HAT
 
     this.hat = new Tone.NoiseSynth({
       noise: {
@@ -145,16 +252,18 @@ class AudioEngine {
     this.synth.volume.value = -12;
     this.synth.connect(this.limiter);
 
-    // SAMPLE ENGINE USES THE SAME MASTER OUTPUT
+    // SAMPLE ENGINE USES SHARED MASTER
 
     sampleEngine.setOutput(this.limiter);
 
-    Tone.getTransport().bpm.value = this.bpm;
+    // SHARED TRANSPORT
+
+    this.transport.bpm.value = this.bpm;
+    this.transport.timeSignature = 4;
 
     this.initialized = true;
 
-    // Load previously imported drum samples.
-    // Failure to load a sample must not disable the synth fallback.
+    // LOAD SAVED DRUM SAMPLES
 
     try {
       const result = await sampleEngine.loadSavedSamples();
@@ -165,20 +274,211 @@ class AudioEngine {
         );
       }
     } catch (error) {
-      console.warn("Could not load saved sample bank:", error);
+      console.warn(
+        "Could not load saved sample bank:",
+        error
+      );
     }
   }
 
-  setBpm(value: number): void {
-    this.bpm = Math.max(
-      40,
-      Math.min(240, value)
+  // --------------------------------------------------
+  // ARRANGEMENT AUDIO DECODING
+  // --------------------------------------------------
+
+  async decodeArrangementAsset(
+    assetId: string,
+    blob: Blob
+  ): Promise<AudioBuffer> {
+    await this.initialize();
+
+    const cached =
+      this.arrangementBufferCache.get(assetId);
+
+    if (cached) {
+      return cached;
+    }
+
+    const arrayBuffer = await blob.arrayBuffer();
+
+    const audioBuffer =
+      await Tone.getContext().decodeAudioData(arrayBuffer);
+
+    this.arrangementBufferCache.set(
+      assetId,
+      audioBuffer
     );
 
+    return audioBuffer;
+  }
+
+  clearArrangementAssetCache(
+    assetId?: string
+  ): void {
+    if (assetId) {
+      this.arrangementBufferCache.delete(assetId);
+      return;
+    }
+
+    this.arrangementBufferCache.clear();
+  }
+
+  // --------------------------------------------------
+  // BPM
+  // --------------------------------------------------
+
+  setBpm(value: number): void {
+    this.bpm = clampBpm(value);
+
     if (this.initialized) {
-      Tone.getTransport().bpm.value = this.bpm;
+      this.transport.bpm.value = this.bpm;
     }
   }
+
+  getBpm(): number {
+    return this.bpm;
+  }
+
+  // --------------------------------------------------
+  // TRANSPORT
+  // --------------------------------------------------
+
+  getTransportState(): TransportState {
+    const state = this.transport.state;
+
+    if (
+      state === "started" ||
+      state === "paused"
+    ) {
+      return state;
+    }
+
+    return "stopped";
+  }
+
+  getTransportPosition(): TransportPosition {
+    const parts = String(this.transport.position)
+      .split(":")
+      .map((part: string) => Number(part));
+
+    const [
+      bar = 0,
+      beat = 0,
+      sixteenth = 0
+    ] = parts;
+
+    return {
+      bar: Number.isFinite(bar) ? bar : 0,
+      beat: Number.isFinite(beat) ? beat : 0,
+      sixteenth: Number.isFinite(sixteenth)
+        ? sixteenth
+        : 0
+    };
+  }
+
+  getCurrentBar(): number {
+    return this.getTransportPosition().bar;
+  }
+
+  async startTransport(): Promise<void> {
+    await this.initialize();
+
+    this.beatOwnsTransport = false;
+
+    if (this.transport.state !== "started") {
+      this.transport.start();
+    }
+  }
+
+  pauseTransport(): void {
+    if (this.transport.state === "started") {
+      this.transport.pause();
+    }
+  }
+
+  stopTransport(resetPosition = true): void {
+    this.stopArrangement(false);
+    this.clearBeatSchedule();
+
+    this.beatOnStep = null;
+    this.beatOwnsTransport = false;
+
+    if (this.transport.state !== "stopped") {
+      this.transport.stop();
+    }
+
+    if (resetPosition) {
+      this.transport.position = "0:0:0";
+    }
+  }
+
+  seekToBar(bar: number): void {
+    this.transport.position = `${clampBar(bar)}:0:0`;
+  }
+
+  // --------------------------------------------------
+  // LOOP
+  // --------------------------------------------------
+
+  setLoop(
+    startBar: number,
+    endBar: number,
+    enabled: boolean
+  ): void {
+    const safeStart = clampBar(startBar);
+
+    const safeEnd = Math.max(
+      safeStart + 1,
+      clampBar(endBar)
+    );
+
+    this.transport.loopStart = `${safeStart}:0:0`;
+    this.transport.loopEnd = `${safeEnd}:0:0`;
+    this.transport.loop = enabled;
+  }
+
+  setLoopEnabled(enabled: boolean): void {
+    this.transport.loop = enabled;
+  }
+
+  isLoopEnabled(): boolean {
+    return this.transport.loop;
+  }
+
+  // --------------------------------------------------
+  // SCHEDULING API
+  // --------------------------------------------------
+
+  scheduleAtBar(
+    bar: number,
+    callback: (time: number) => void
+  ): ScheduledEventId {
+    return this.transport.schedule(
+      (time: number) => callback(time),
+      `${clampBar(bar)}:0:0`
+    );
+  }
+
+  scheduleRepeat(
+    callback: (time: number) => void,
+    interval: string,
+    startPosition = "0:0:0"
+  ): ScheduledEventId {
+    return this.transport.scheduleRepeat(
+      (time: number) => callback(time),
+      interval,
+      startPosition
+    );
+  }
+
+  clearScheduledEvent(
+    eventId: ScheduledEventId
+  ): void {
+    this.transport.clear(eventId);
+  }
+
+  // --------------------------------------------------
+  // BEAT LAB PATTERN
+  // --------------------------------------------------
 
   setPattern(pattern: DrumPattern): void {
     this.pattern = {
@@ -188,6 +488,48 @@ class AudioEngine {
     };
   }
 
+  getPattern(): DrumPattern {
+    return {
+      kick: [...this.pattern.kick],
+      snare: [...this.pattern.snare],
+      hat: [...this.pattern.hat]
+    };
+  }
+
+  private isValidPattern(
+    pattern: DrumPattern | undefined
+  ): pattern is DrumPattern {
+    if (!pattern) {
+      return false;
+    }
+
+    const lanes: DrumLane[] = [
+      "kick",
+      "snare",
+      "hat"
+    ];
+
+    return lanes.every(
+      (lane) =>
+        Array.isArray(pattern[lane]) &&
+        pattern[lane].length === 16 &&
+        pattern[lane].every(
+          (step) => typeof step === "boolean"
+        )
+    );
+  }
+
+  private clearBeatSchedule(): void {
+    this.beatRunId++;
+
+    if (this.beatScheduleId !== null) {
+      this.transport.clear(this.beatScheduleId);
+      this.beatScheduleId = null;
+    }
+
+    this.beatCurrentStep = 0;
+  }
+
   async startBeat(
     bpm: number,
     pattern: DrumPattern,
@@ -195,26 +537,38 @@ class AudioEngine {
   ): Promise<void> {
     await this.initialize();
 
+    this.stopArrangement(false);
+    this.clearBeatSchedule();
+
     this.setBpm(bpm);
     this.setPattern(pattern);
 
-    this.onStep = onStep ?? null;
-    this.currentStep = 0;
+    this.beatOnStep = onStep ?? null;
+    this.beatCurrentStep = 0;
+    this.beatOwnsTransport = true;
 
-    const transport = Tone.getTransport();
+    if (this.transport.state !== "stopped") {
+      this.transport.stop();
+    }
 
-    transport.stop();
-    transport.position = "0:0:0";
+    this.transport.position = "0:0:0";
 
-    if (this.scheduleId === null) {
-      this.scheduleId = transport.scheduleRepeat(
-        (time) => {
-          const step = this.currentStep;
+    const currentRunId = this.beatRunId;
+
+    this.beatScheduleId =
+      this.transport.scheduleRepeat(
+        (time: number) => {
+          if (currentRunId !== this.beatRunId) {
+            return;
+          }
+
+          const step = this.beatCurrentStep;
 
           // KICK
 
           if (this.pattern.kick[step]) {
-            const velocity = step % 4 === 0 ? 112 : 100;
+            const velocity =
+              step % 4 === 0 ? 112 : 100;
 
             const played = sampleEngine.playLane(
               "kick",
@@ -235,11 +589,9 @@ class AudioEngine {
           // SNARE
 
           if (this.pattern.snare[step]) {
-            const velocity = 102;
-
             const played = sampleEngine.playLane(
               "snare",
-              velocity,
+              102,
               time
             );
 
@@ -273,19 +625,21 @@ class AudioEngine {
             }
           }
 
-          // VISUAL TRANSPORT SYNCHRONIZATION
+          // VISUAL SYNCHRONIZATION
 
           Tone.Draw.schedule(() => {
-            this.onStep?.(step);
+            if (currentRunId === this.beatRunId) {
+              this.beatOnStep?.(step);
+            }
           }, time);
 
-          this.currentStep = (step + 1) % 16;
+          this.beatCurrentStep =
+            (step + 1) % 16;
         },
         "16n"
       );
-    }
 
-    transport.start();
+    this.transport.start();
   }
 
   stopBeat(): void {
@@ -293,20 +647,635 @@ class AudioEngine {
       return;
     }
 
-    const transport = Tone.getTransport();
+    const shouldStopTransport =
+      this.beatOwnsTransport;
 
-    transport.stop();
-    transport.position = "0:0:0";
+    this.clearBeatSchedule();
 
-    Tone.Draw.cancel();
+    this.beatOnStep?.(0);
+    this.beatOnStep = null;
+    this.beatOwnsTransport = false;
 
-    this.currentStep = 0;
+    if (shouldStopTransport) {
+      if (this.transport.state !== "stopped") {
+        this.transport.stop();
+      }
 
-    this.onStep?.(0);
-    this.onStep = null;
+      this.transport.position = "0:0:0";
+    }
   }
 
-  async triggerDrum(lane: DrumLane): Promise<void> {
+  // --------------------------------------------------
+  // MASTER MIXER
+  // --------------------------------------------------
+
+  setMasterVolume(value: number): void {
+    setMasterOutputVolume(value);
+  }
+
+  // --------------------------------------------------
+  // ARRANGEMENT TRACK MIXER
+  // --------------------------------------------------
+
+  private shouldPlayTrack(
+    settings: ArrangementTrackSettings,
+    hasSolo: boolean
+  ): boolean {
+    if (settings.muted) {
+      return false;
+    }
+
+    if (hasSolo && !settings.solo) {
+      return false;
+    }
+
+    return settings.volume > 0;
+  }
+
+  setArrangementTrackSettings(
+    tracks: ArrangementTrackSettings[]
+  ): void {
+    const hasSolo = tracks.some(
+      (track) => track.solo
+    );
+
+    for (const track of tracks) {
+      const output =
+        this.arrangementTrackOutputs.get(track.id);
+
+      if (!output) {
+        continue;
+      }
+
+      const audible = this.shouldPlayTrack(
+        track,
+        hasSolo
+      );
+
+      const volume = Math.max(
+        0,
+        Math.min(100, track.volume)
+      );
+
+      output.gain.rampTo(
+        audible ? volume / 100 : 0,
+        0.02
+      );
+
+      const panner = this.arrangementTrackPanners.get(track.id);
+
+      if (panner) {
+        const pan = Math.max(
+          -100,
+          Math.min(100, Number.isFinite(track.pan) ? track.pan : 0)
+        );
+
+        panner.pan.rampTo(pan / 100, 0.02);
+      }
+    }
+  }
+
+  // --------------------------------------------------
+  // ARRANGEMENT DRUM VOICES
+  // --------------------------------------------------
+
+  private createArrangementDrumVoices(
+    output: Tone.Gain
+  ): ArrangementDrumVoices {
+    const kick = new Tone.MembraneSynth({
+      pitchDecay: 0.035,
+      octaves: 7,
+      envelope: {
+        attack: 0.001,
+        decay: 0.2,
+        sustain: 0,
+        release: 0.01
+      }
+    });
+
+    kick.volume.value = -8;
+    kick.connect(output);
+
+    const snare = new Tone.NoiseSynth({
+      noise: {
+        type: "white"
+      },
+      envelope: {
+        attack: 0.001,
+        decay: 0.14,
+        sustain: 0,
+        release: 0.01
+      }
+    });
+
+    snare.volume.value = -15;
+    snare.connect(output);
+
+    const hat = new Tone.NoiseSynth({
+      noise: {
+        type: "white"
+      },
+      envelope: {
+        attack: 0.001,
+        decay: 0.04,
+        sustain: 0,
+        release: 0.005
+      }
+    });
+
+    hat.volume.value = -23;
+
+    const hatFilter = new Tone.Filter(
+      8000,
+      "highpass",
+      -24
+    );
+
+    hat.connect(hatFilter);
+    hatFilter.connect(output);
+
+    return {
+      kick,
+      snare,
+      hat,
+      hatFilter
+    };
+  }
+
+  private playArrangementLane(
+    lane: DrumLane,
+    velocity: number,
+    time: number,
+    output: Tone.Gain,
+    voices: ArrangementDrumVoices
+  ): void {
+    const played = sampleEngine.playLane(
+      lane,
+      velocity,
+      time,
+      output
+    );
+
+    if (played) {
+      return;
+    }
+
+    if (lane === "kick") {
+      voices.kick.triggerAttackRelease(
+        "C1",
+        "8n",
+        time,
+        0.85
+      );
+    }
+
+    if (lane === "snare") {
+      voices.snare.triggerAttackRelease(
+        "8n",
+        time,
+        0.8
+      );
+    }
+
+    if (lane === "hat") {
+      voices.hat.triggerAttackRelease(
+        "32n",
+        time,
+        0.55
+      );
+    }
+  }
+
+  private playArrangementPatternStep(
+    pattern: DrumPattern,
+    step: number,
+    time: number,
+    output: Tone.Gain,
+    voices: ArrangementDrumVoices
+  ): void {
+    if (pattern.kick[step]) {
+      const velocity =
+        step % 4 === 0 ? 112 : 100;
+
+      this.playArrangementLane(
+        "kick",
+        velocity,
+        time,
+        output,
+        voices
+      );
+    }
+
+    if (pattern.snare[step]) {
+      this.playArrangementLane(
+        "snare",
+        102,
+        time,
+        output,
+        voices
+      );
+    }
+
+    if (pattern.hat[step]) {
+      const velocity =
+        step % 4 === 0 ? 76 : 60;
+
+      this.playArrangementLane(
+        "hat",
+        velocity,
+        time,
+        output,
+        voices
+      );
+    }
+  }
+
+  // --------------------------------------------------
+  // ARRANGEMENT PLAYBACK
+  // --------------------------------------------------
+
+  async startArrangement(
+    clips: ArrangementAudioClip[],
+    tracks: ArrangementTrackSettings[],
+    bpm: number,
+    onEnded?: () => void
+  ): Promise<void> {
+    await this.initialize();
+
+    this.stopBeat();
+    this.stopArrangement(true);
+
+    this.setBpm(bpm);
+
+    if (!this.limiter) {
+      throw new Error(
+        "The master audio output is not initialized."
+      );
+    }
+
+    const trackMap = new Map(
+      tracks.map((track) => [track.id, track])
+    );
+
+    const playableClips = clips.filter((clip) => {
+      const hasAudio =
+        Boolean(clip.buffer) &&
+        (clip.buffer?.duration ?? 0) > 0;
+
+      const hasPattern =
+        this.isValidPattern(clip.pattern);
+
+      return (
+        trackMap.has(clip.trackId) &&
+        clip.startBar >= 1 &&
+        clip.lengthBars >= 1 &&
+        (hasAudio || hasPattern)
+      );
+    });
+
+    if (playableClips.length === 0) {
+      throw new Error(
+        "There are no playable audio or pattern clips in this arrangement."
+      );
+    }
+
+    this.arrangementOnEnded = onEnded ?? null;
+
+    const currentRunId = this.arrangementRunId;
+
+    const secondsPerBar = 240 / this.bpm;
+
+    const hasSolo = tracks.some(
+      (track) => track.solo
+    );
+
+    const activeTrackIds = new Set(
+      playableClips.map(
+        (clip) => clip.trackId
+      )
+    );
+
+    // CREATE ONE OUTPUT PER TRACK
+
+    for (const trackId of activeTrackIds) {
+      const settings = trackMap.get(trackId);
+
+      if (!settings) {
+        continue;
+      }
+
+      const audible = this.shouldPlayTrack(
+        settings,
+        hasSolo
+      );
+
+      const initialGain = audible
+        ? Math.max(
+            0,
+            Math.min(100, settings.volume)
+          ) / 100
+        : 0;
+
+      const output = new Tone.Gain(initialGain);
+      const initialPan = Math.max(
+        -100,
+        Math.min(100, Number.isFinite(settings.pan) ? settings.pan : 0)
+      );
+      const panner = new Tone.Panner(initialPan / 100);
+
+      output.connect(panner);
+      panner.connect(this.limiter);
+
+      this.arrangementTrackOutputs.set(
+        trackId,
+        output
+      );
+      this.arrangementTrackPanners.set(
+        trackId,
+        panner
+      );
+
+      const hasPattern = playableClips.some(
+        (clip) =>
+          clip.trackId === trackId &&
+          this.isValidPattern(clip.pattern)
+      );
+
+      if (hasPattern) {
+        this.arrangementDrumVoices.set(
+          trackId,
+          this.createArrangementDrumVoices(output)
+        );
+      }
+    }
+
+    let finalBar = 1;
+
+    try {
+      for (const clip of playableClips) {
+        if (currentRunId !== this.arrangementRunId) {
+          return;
+        }
+
+        const output =
+          this.arrangementTrackOutputs.get(
+            clip.trackId
+          );
+
+        if (!output) {
+          continue;
+        }
+
+        const startBar = Math.max(
+          1,
+          Math.floor(clip.startBar)
+        );
+
+        const lengthBars = Math.max(
+          1,
+          Math.floor(clip.lengthBars)
+        );
+
+        finalBar = Math.max(
+          finalBar,
+          startBar + lengthBars
+        );
+
+        // --------------------------------------------
+        // AUDIO CLIP
+        // --------------------------------------------
+
+        if (clip.buffer) {
+          const duration = Math.min(
+            clip.buffer.duration,
+            lengthBars * secondsPerBar
+          );
+
+          if (duration > 0) {
+            const player = new Tone.Player(
+              clip.buffer
+            );
+
+            player.fadeOut = 0.005;
+            player.connect(output);
+
+            player.sync();
+
+            player.start(
+              `${startBar - 1}:0:0`,
+              0,
+              duration
+            );
+
+            this.arrangementPlayers.push(player);
+          }
+        }
+
+        // --------------------------------------------
+        // PATTERN CLIP
+        // --------------------------------------------
+
+        if (this.isValidPattern(clip.pattern)) {
+          const pattern = clip.pattern;
+
+          const voices =
+            this.arrangementDrumVoices.get(
+              clip.trackId
+            );
+
+          if (!voices) {
+            continue;
+          }
+
+          const totalSteps = lengthBars * 16;
+
+          for (
+            let stepIndex = 0;
+            stepIndex < totalSteps;
+            stepIndex++
+          ) {
+            const barOffset = Math.floor(
+              stepIndex / 16
+            );
+
+            const stepInBar = stepIndex % 16;
+
+            const beat = Math.floor(
+              stepInBar / 4
+            );
+
+            const sixteenth = stepInBar % 4;
+
+            const position = [
+              startBar - 1 + barOffset,
+              beat,
+              sixteenth
+            ].join(":");
+
+            const eventId = this.transport.schedule(
+              (time: number) => {
+                if (
+                  currentRunId !== this.arrangementRunId
+                ) {
+                  return;
+                }
+
+                this.playArrangementPatternStep(
+                  pattern,
+                  stepInBar,
+                  time,
+                  output,
+                  voices
+                );
+              },
+              position
+            );
+
+            this.arrangementEventIds.push(eventId);
+          }
+        }
+      }
+
+      // ----------------------------------------------
+      // ARRANGEMENT END EVENT
+      // ----------------------------------------------
+
+      const endEventId = this.transport.schedule(
+        (time: number) => {
+          if (
+            currentRunId !== this.arrangementRunId
+          ) {
+            return;
+          }
+
+          Tone.Draw.schedule(() => {
+            if (
+              currentRunId !== this.arrangementRunId
+            ) {
+              return;
+            }
+
+            const callback =
+              this.arrangementOnEnded;
+
+            this.stopArrangement(true);
+
+            callback?.();
+          }, time);
+        },
+        `${finalBar - 1}:0:0`
+      );
+
+      this.arrangementEventIds.push(endEventId);
+
+      this.beatOwnsTransport = false;
+
+      this.transport.stop();
+      this.transport.position = "0:0:0";
+      this.transport.start();
+    } catch (error) {
+      this.stopArrangement(true);
+      throw error;
+    }
+  }
+
+  setArrangementBpm(value: number): void {
+    this.setBpm(value);
+  }
+
+  // --------------------------------------------------
+  // STOP ARRANGEMENT
+  // --------------------------------------------------
+
+  stopArrangement(resetPosition = true): void {
+    this.arrangementRunId++;
+
+    for (const eventId of this.arrangementEventIds) {
+      try {
+        this.transport.clear(eventId);
+      } catch (error) {
+        console.warn(
+          "Could not clear arrangement event:",
+          error
+        );
+      }
+    }
+
+    this.arrangementEventIds = [];
+
+    if (
+      this.initialized &&
+      this.transport.state !== "stopped"
+    ) {
+      this.transport.stop();
+    }
+
+    // STOP AND DISPOSE AUDIO PLAYERS
+
+    for (const player of this.arrangementPlayers) {
+      try {
+        player.unsync();
+        player.dispose();
+      } catch {
+        // Ignore already disposed players.
+      }
+    }
+
+    this.arrangementPlayers = [];
+
+    // DISPOSE ARRANGEMENT DRUM VOICES
+
+    for (const voices of this.arrangementDrumVoices.values()) {
+      try {
+        voices.kick.dispose();
+        voices.snare.dispose();
+        voices.hat.dispose();
+        voices.hatFilter.dispose();
+      } catch {
+        // Ignore already disposed voices.
+      }
+    }
+
+    this.arrangementDrumVoices.clear();
+
+    // DISPOSE TRACK OUTPUTS
+
+    for (const output of this.arrangementTrackOutputs.values()) {
+      try {
+        output.dispose();
+      } catch {
+        // Ignore already disposed outputs.
+      }
+    }
+
+    this.arrangementTrackOutputs.clear();
+
+    // DISPOSE TRACK PANNERS
+
+    for (const panner of this.arrangementTrackPanners.values()) {
+      try {
+        panner.dispose();
+      } catch {
+        // Ignore already disposed panners.
+      }
+    }
+
+    this.arrangementTrackPanners.clear();
+
+    this.arrangementOnEnded = null;
+
+    if (resetPosition && this.initialized) {
+      this.transport.position = "0:0:0";
+    }
+  }
+
+  // --------------------------------------------------
+  // DRUM AUDITION
+  // --------------------------------------------------
+
+  async triggerDrum(
+    lane: DrumLane
+  ): Promise<void> {
     await this.initialize();
 
     const time = Tone.now();
@@ -326,8 +1295,6 @@ class AudioEngine {
     if (played) {
       return;
     }
-
-    // Synthesized fallback when no sample is installed.
 
     if (lane === "kick") {
       this.kick?.triggerAttackRelease(
@@ -355,6 +1322,10 @@ class AudioEngine {
     }
   }
 
+  // --------------------------------------------------
+  // SYNTH
+  // --------------------------------------------------
+
   async playNote(note: string): Promise<void> {
     await this.initialize();
 
@@ -365,6 +1336,10 @@ class AudioEngine {
       0.7
     );
   }
+
+  // --------------------------------------------------
+  // SAMPLE MANAGEMENT
+  // --------------------------------------------------
 
   async importSamples(
     lane: DrumLane,
@@ -387,7 +1362,10 @@ class AudioEngine {
   async previewSample(id: string): Promise<void> {
     await this.initialize();
 
-    const played = sampleEngine.playSample(id, 110);
+    const played = sampleEngine.playSample(
+      id,
+      110
+    );
 
     if (!played) {
       throw new Error(

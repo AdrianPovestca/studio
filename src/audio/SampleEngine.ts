@@ -249,9 +249,7 @@ class SampleEngine {
     }
 
     const storedSamples: StoredAudioSample[] = [];
-
     const decodedSamples: LoadedAudioSample[] = [];
-
     const skipped: string[] = [];
 
     for (const file of files) {
@@ -349,8 +347,6 @@ class SampleEngine {
 
     let candidates = matchingSamples;
 
-    // If no exact velocity layer exists, choose the closest layer.
-
     if (candidates.length === 0) {
       let smallestDistance = Infinity;
 
@@ -382,8 +378,6 @@ class SampleEngine {
       });
     }
 
-    // Prefer the most specific matching velocity layer.
-
     const smallestRange = Math.min(
       ...candidates.map(
         (sample) =>
@@ -402,8 +396,6 @@ class SampleEngine {
       .sort((a, b) =>
         a.asset.name.localeCompare(b.asset.name)
       );
-
-    // Round-robin variation within the selected layer.
 
     const first = candidates[0];
 
@@ -439,9 +431,12 @@ class SampleEngine {
   private playBuffer(
     buffer: AudioBuffer,
     velocity: number,
-    time: number
+    time: number,
+    trackOutput?: Tone.Gain
   ): boolean {
-    if (!this.output) {
+    const destination = trackOutput ?? this.output;
+
+    if (!destination) {
       return false;
     }
 
@@ -449,10 +444,8 @@ class SampleEngine {
       const player = new Tone.Player(buffer);
 
       player.volume.value = this.velocityToDb(velocity);
-
       player.fadeOut = 0.005;
-
-      player.connect(this.output);
+      player.connect(destination);
 
       player.onstop = () => {
         player.dispose();
@@ -470,7 +463,8 @@ class SampleEngine {
   playLane(
     lane: DrumLane,
     velocity: number,
-    time: number
+    time: number,
+    trackOutput?: Tone.Gain
   ): boolean {
     const selected = this.selectSample(lane, velocity);
 
@@ -481,7 +475,8 @@ class SampleEngine {
     return this.playBuffer(
       selected.buffer,
       velocity,
-      time
+      time,
+      trackOutput
     );
   }
 

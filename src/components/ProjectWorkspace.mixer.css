@@ -1,0 +1,135 @@
+/* ===========================================
+   STUDIO — MIXER EXTENSIONS
+   Track panning and global master level
+=========================================== */
+
+.pw-master-control {
+  min-width: 178px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 12px;
+  color: #9aa7aa;
+  border-left: 1px solid #343e41;
+}
+
+.pw-master-control > span {
+  color: #8d999d;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: .9px;
+}
+
+.pw-master-control > svg {
+  flex-shrink: 0;
+  color: #aab8b8;
+}
+
+.pw-master-control input {
+  width: 92px;
+  height: 13px;
+  margin: 0;
+  accent-color: #c2ceca;
+  cursor: pointer;
+}
+
+.pw-master-control strong {
+  min-width: 34px;
+  color: #dce4e4;
+  font-size: 9px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.pw-track-control-content {
+  gap: 6px;
+}
+
+.pw-track-pan-row {
+  min-width: 0;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-left: 1px;
+  color: #829094;
+}
+
+.pw-track-pan-row > span {
+  width: 22px;
+  flex-shrink: 0;
+  color: #839094;
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: .7px;
+}
+
+.pw-track-pan-row input {
+  width: 100%;
+  min-width: 0;
+  height: 12px;
+  margin: 0;
+  accent-color: #aebebe;
+  cursor: pointer;
+}
+
+.pw-track-pan-row strong {
+  width: 28px;
+  flex-shrink: 0;
+  color: #b9c5c5;
+  font-size: 8px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+@media (max-width: 1200px) {
+  .pw-master-control {
+    min-width: 150px;
+    gap: 7px;
+    padding: 0 8px;
+  }
+
+  .pw-master-control input {
+    width: 72px;
+  }
+}
+
+@media (max-width: 850px) {
+  .pw-master-control {
+    min-width: 118px;
+    gap: 6px;
+    padding: 0 5px;
+  }
+
+  .pw-master-control > span {
+    display: none;
+  }
+
+  .pw-master-control input {
+    width: 62px;
+  }
+}
+
+@media (max-width: 600px) {
+  .pw-master-control {
+    min-width: 95px;
+    gap: 5px;
+    border-left: 0;
+    padding: 0;
+  }
+
+  .pw-master-control input {
+    width: 46px;
+  }
+
+  .pw-master-control strong {
+    min-width: 28px;
+    font-size: 8px;
+  }
+
+  .pw-track-pan-row {
+    gap: 4px;
+  }
+}

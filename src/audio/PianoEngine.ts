@@ -1,4 +1,12 @@
-export type PianoVelocityLayer = "full" | "soft" | "medium" | "hard";
+import * as Tone from "tone";
+
+import { getMasterLimiter } from "./AudioMaster";
+
+export type PianoVelocityLayer =
+  | "full"
+  | "soft"
+  | "medium"
+  | "hard";
 
 export interface PianoSampleAsset {
   id: string;
@@ -22,8 +30,8 @@ interface LoadedPianoSample {
 
 interface PianoVoice {
   token: string;
-  source: AudioBufferSourceNode;
-  gain: GainNode;
+  player: Tone.Player;
+  gain: Tone.Gain;
   level: number;
   released: boolean;
   stopping: boolean;
@@ -34,8 +42,8 @@ export interface PianoSampleImportResult {
   skipped: string[];
 }
 
-export const PIANO_MIN_MIDI = 21; // A0
-export const PIANO_MAX_MIDI = 108; // C8
+export const PIANO_MIN_MIDI = 21;
+export const PIANO_MAX_MIDI = 108;
 
 export const PIANO_VELOCITY_RANGES: Record<
   PianoVelocityLayer,
@@ -56,18 +64,26 @@ const DATABASE_NAME = "studio-piano-sampler";
 const DATABASE_VERSION = 1;
 const STORE_NAME = "piano-samples";
 const MAX_FILE_SIZE = 80 * 1024 * 1024;
-const SUPPORTED_EXTENSIONS = new Set(["wav", "wave"]);
+
+const SUPPORTED_EXTENSIONS = new Set([
+  "wav",
+  "wave"
+]);
 
 export function midiToNoteName(midi: number): string {
   const safeMidi = Math.round(midi);
-  const note = NOTE_NAMES[((safeMidi % 12) + 12) % 12];
+
+  const note =
+    NOTE_NAMES[((safeMidi % 12) + 12) % 12];
+
   const octave = Math.floor(safeMidi / 12) - 1;
 
   return `${note}${octave}`;
 }
 
-export function parseNoteFromFilename(filename: string): number | null {
-  // Exemple: Piano_C4.wav, Grand-A#3.wav, Sample_Ab2.wav.
+export function parseNoteFromFilename(
+  filename: string
+): number | null {
   const match = filename.match(
     /(?:^|[_\-\s])([A-Ga-g])([#b]?)(-?\d+)(?=[_.\-\s]|$)/
   );
@@ -102,9 +118,11 @@ export function parseNoteFromFilename(filename: string): number | null {
 
   const midi = (octave + 1) * 12 + pitchClass;
 
-  return Number.isInteger(midi) &&
+  return (
+    Number.isInteger(midi) &&
     midi >= PIANO_MIN_MIDI &&
     midi <= PIANO_MAX_MIDI
+  )
     ? midi
     : null;
 }
@@ -128,67 +146,58 @@ function distanceToRange(
 class PianoEngine {
   private databasePromise: Promise<IDBDatabase> | null = null;
 
-  private context: AudioContext | null = null;
-  private masterGain: GainNode | null = null;
+  private masterGain: Tone.Gain | null = null;
 
-  private loadedSamples = new Map<string, LoadedPianoSample>();
+  private loadedSamples = new Map<
+    string,
+    LoadedPianoSample
+  >();
+
   private roundRobinCounters = new Map<string, number>();
+
   private activeVoices = new Map<string, PianoVoice>();
+
   private pendingTokens = new Set<string>();
 
   private samplesLoaded = false;
+
   private samplesLoading: Promise<void> | null = null;
 
   private sustainEnabled = false;
+
   private releaseSeconds = 0.65;
+
   private volume = 0.82;
 
-  private getContext(): AudioContext {
-    if (!this.context) {
-      const AudioContextConstructor = window.AudioContext;
+  // --------------------------------------------------
+  // SHARED MASTER OUTPUT
+  // --------------------------------------------------
 
-      if (!AudioContextConstructor) {
-        throw new Error(
-          "Web Audio is not supported by this browser."
-        );
-      }
+  private ensureMasterOutput(): Tone.Gain {
+    if (!this.masterGain) {
+      this.masterGain = new Tone.Gain(this.volume);
 
-      const context = new AudioContextConstructor({
-        latencyHint: "interactive"
-      });
-
-      const masterGain = context.createGain();
-      const compressor = context.createDynamicsCompressor();
-
-      masterGain.gain.value = this.volume;
-
-      compressor.threshold.value = -8;
-      compressor.knee.value = 3;
-      compressor.ratio.value = 12;
-      compressor.attack.value = 0.003;
-      compressor.release.value = 0.18;
-
-      masterGain.connect(compressor);
-      compressor.connect(context.destination);
-
-      this.context = context;
-      this.masterGain = masterGain;
+      this.masterGain.connect(getMasterLimiter());
     }
 
-    return this.context;
+    return this.masterGain;
   }
 
-  private async ensureReady(): Promise<AudioContext> {
-    const context = this.getContext();
+  // --------------------------------------------------
+  // AUDIO INITIALIZATION
+  // --------------------------------------------------
 
-    if (context.state !== "running") {
-      await context.resume();
-    }
+  private async ensureReady(): Promise<void> {
+    await Tone.start();
+
+    this.ensureMasterOutput();
 
     await this.ensureSavedSamplesLoaded();
-
-    return context;
   }
+
+  // --------------------------------------------------
+  // INDEXEDDB
+  // --------------------------------------------------
 
   private openDatabase(): Promise<IDBDatabase> {
     if (this.databasePromise) {
@@ -257,7 +266,9 @@ class PianoEngine {
     return this.databasePromise;
   }
 
-  private async readStoredSamples(): Promise<StoredPianoSample[]> {
+  private async readStoredSamples(): Promise<
+    StoredPianoSample[]
+  > {
     const database = await this.openDatabase();
 
     return new Promise((resolve, reject) => {
@@ -271,7 +282,9 @@ class PianoEngine {
         .getAll();
 
       request.onsuccess = () => {
-        resolve(request.result as StoredPianoSample[]);
+        resolve(
+          request.result as StoredPianoSample[]
+        );
       };
 
       request.onerror = () => {
@@ -314,11 +327,17 @@ class PianoEngine {
       transaction.onabort = () => {
         reject(
           transaction.error ||
-            new Error("Piano sample import was interrupted.")
+            new Error(
+              "Piano sample import was interrupted."
+            )
         );
       };
     });
   }
+
+  // --------------------------------------------------
+  // LOAD SAVED SAMPLES
+  // --------------------------------------------------
 
   private async ensureSavedSamplesLoaded(): Promise<void> {
     if (this.samplesLoaded) {
@@ -339,7 +358,6 @@ class PianoEngine {
   }
 
   private async loadSavedSamples(): Promise<void> {
-    const context = this.getContext();
     const storedSamples = await this.readStoredSamples();
 
     for (const stored of storedSamples) {
@@ -350,7 +368,7 @@ class PianoEngine {
       try {
         const bytes = await stored.blob.arrayBuffer();
 
-        const buffer = await context.decodeAudioData(
+        const buffer = await Tone.getContext().decodeAudioData(
           bytes.slice(0)
         );
 
@@ -369,6 +387,10 @@ class PianoEngine {
     }
   }
 
+  // --------------------------------------------------
+  // SAMPLE LIST
+  // --------------------------------------------------
+
   async getSamples(): Promise<PianoSampleAsset[]> {
     const stored = await this.readStoredSamples();
 
@@ -381,6 +403,10 @@ class PianoEngine {
           a.name.localeCompare(b.name)
       );
   }
+
+  // --------------------------------------------------
+  // SAMPLE IMPORT
+  // --------------------------------------------------
 
   async importFiles(
     files: File[],
@@ -404,10 +430,12 @@ class PianoEngine {
       throw new Error("Choose a valid velocity layer.");
     }
 
-    const context = await this.ensureReady();
+    await this.ensureReady();
 
     const storedSamples: StoredPianoSample[] = [];
+
     const decodedSamples: LoadedPianoSample[] = [];
+
     const skipped: string[] = [];
 
     for (const file of files) {
@@ -437,7 +465,7 @@ class PianoEngine {
       try {
         const bytes = await file.arrayBuffer();
 
-        const buffer = await context.decodeAudioData(
+        const buffer = await Tone.getContext().decodeAudioData(
           bytes.slice(0)
         );
 
@@ -471,7 +499,9 @@ class PianoEngine {
           error
         );
 
-        skipped.push(`${file.name} (could not decode)`);
+        skipped.push(
+          `${file.name} (could not decode)`
+        );
       }
     }
 
@@ -490,6 +520,10 @@ class PianoEngine {
       skipped
     };
   }
+
+  // --------------------------------------------------
+  // SAMPLE SELECTION
+  // --------------------------------------------------
 
   private chooseSample(
     midi: number,
@@ -557,12 +591,17 @@ class PianoEngine {
       first.asset.velocityMax
     ].join(":");
 
-    const index = this.roundRobinCounters.get(key) || 0;
+    const index =
+      this.roundRobinCounters.get(key) || 0;
 
     this.roundRobinCounters.set(key, index + 1);
 
     return candidates[index % candidates.length];
   }
+
+  // --------------------------------------------------
+  // NOTE ON
+  // --------------------------------------------------
 
   async noteOn(
     midi: number,
@@ -582,79 +621,83 @@ class PianoEngine {
     this.pendingTokens.add(token);
 
     try {
-      const context = await this.ensureReady();
+      await this.ensureReady();
 
-      // A key may be released before the samples finish loading.
+      // The key may have been released while samples loaded.
+
       if (!this.pendingTokens.has(token)) {
         return;
       }
 
       this.pendingTokens.delete(token);
 
-      const sample = this.chooseSample(midi, velocity);
+      const sample = this.chooseSample(
+        midi,
+        velocity
+      );
 
-      if (!sample || !this.masterGain) {
+      const masterGain = this.ensureMasterOutput();
+
+      if (!sample) {
         throw new Error(
           "Import at least one piano WAV sample before playing."
         );
       }
 
-      const source = context.createBufferSource();
-      const gain = context.createGain();
-
       const normalizedVelocity =
         Math.max(1, Math.min(127, velocity)) / 127;
 
       const level =
-        0.2 + Math.pow(normalizedVelocity, 1.25) * 0.8;
+        0.2 +
+        Math.pow(normalizedVelocity, 1.25) * 0.8;
 
       const playbackRate = Math.pow(
         2,
         (midi - sample.asset.rootMidi) / 12
       );
 
-      const now = context.currentTime;
+      const player = new Tone.Player(sample.buffer);
 
-      source.buffer = sample.buffer;
+      player.playbackRate = playbackRate;
+      player.fadeOut = 0.005;
 
-      source.playbackRate.setValueAtTime(
-        playbackRate,
-        now
-      );
+      const gain = new Tone.Gain(level);
 
-      gain.gain.setValueAtTime(0.0001, now);
-
-      gain.gain.linearRampToValueAtTime(
-        level,
-        now + 0.008
-      );
-
-      source.connect(gain);
-      gain.connect(this.masterGain);
+      player.connect(gain);
+      gain.connect(masterGain);
 
       const voice: PianoVoice = {
         token,
-        source,
+        player,
         gain,
         level,
         released: false,
         stopping: false
       };
 
-      source.onended = () => {
-        source.disconnect();
-        gain.disconnect();
+      player.onstop = () => {
         this.activeVoices.delete(token);
+
+        try {
+          player.dispose();
+          gain.dispose();
+        } catch {
+          // The voice may already have been disposed.
+        }
       };
 
       this.activeVoices.set(token, voice);
 
-      source.start(now);
+      player.start();
     } catch (error) {
       this.pendingTokens.delete(token);
       throw error;
     }
   }
+
+  // --------------------------------------------------
+  // NOTE OFF
+  // --------------------------------------------------
 
   noteOff(token: string): void {
     this.pendingTokens.delete(token);
@@ -674,31 +717,41 @@ class PianoEngine {
   }
 
   private releaseVoice(voice: PianoVoice): void {
-    if (voice.stopping || !this.context) {
+    if (voice.stopping) {
       return;
     }
 
     voice.stopping = true;
 
-    const now = this.context.currentTime;
-    const end = now + this.releaseSeconds;
-    const param = voice.gain.gain;
+    const now = Tone.now();
 
-    param.cancelScheduledValues(now);
+    const releaseEnd =
+      now + this.releaseSeconds;
 
-    param.setValueAtTime(
-      Math.max(0.0001, param.value),
+    const gainParam = voice.gain.gain;
+
+    gainParam.cancelScheduledValues(now);
+
+    gainParam.setValueAtTime(
+      Math.max(0.0001, gainParam.value),
       now
     );
 
-    param.linearRampToValueAtTime(0.0001, end);
+    gainParam.rampTo(
+      0.0001,
+      this.releaseSeconds
+    );
 
     try {
-      voice.source.stop(end + 0.03);
+      voice.player.stop(releaseEnd + 0.03);
     } catch {
-      // The sample may already have finished naturally.
+      // The sample may already have finished.
     }
   }
+
+  // --------------------------------------------------
+  // SUSTAIN
+  // --------------------------------------------------
 
   setSustain(enabled: boolean): void {
     this.sustainEnabled = enabled;
@@ -712,6 +765,10 @@ class PianoEngine {
     }
   }
 
+  // --------------------------------------------------
+  // RELEASE
+  // --------------------------------------------------
+
   setRelease(seconds: number): void {
     this.releaseSeconds = Math.max(
       0.08,
@@ -719,42 +776,55 @@ class PianoEngine {
     );
   }
 
-  setVolume(value: number): void {
-    this.volume = Math.max(0, Math.min(1, value));
+  // --------------------------------------------------
+  // VOLUME
+  // --------------------------------------------------
 
-    if (this.context && this.masterGain) {
-      this.masterGain.gain.setTargetAtTime(
+  setVolume(value: number): void {
+    this.volume = Math.max(
+      0,
+      Math.min(1, value)
+    );
+
+    if (this.masterGain) {
+      this.masterGain.gain.rampTo(
         this.volume,
-        this.context.currentTime,
         0.015
       );
     }
   }
 
+  // --------------------------------------------------
+  // SAMPLE PREVIEW
+  // --------------------------------------------------
+
   async previewSample(id: string): Promise<void> {
-    const context = await this.ensureReady();
+    await this.ensureReady();
+
     const sample = this.loadedSamples.get(id);
 
-    if (!sample || !this.masterGain) {
-      throw new Error("This piano sample is not loaded.");
+    const masterGain = this.ensureMasterOutput();
+
+    if (!sample) {
+      throw new Error(
+        "This piano sample is not loaded."
+      );
     }
 
-    const source = context.createBufferSource();
-    const gain = context.createGain();
+    const player = new Tone.Player(sample.buffer);
 
-    source.buffer = sample.buffer;
-    gain.gain.value = 0.8;
+    player.connect(masterGain);
 
-    source.connect(gain);
-    gain.connect(this.masterGain);
-
-    source.onended = () => {
-      source.disconnect();
-      gain.disconnect();
+    player.onstop = () => {
+      player.dispose();
     };
 
-    source.start();
+    player.start();
   }
+
+  // --------------------------------------------------
+  // REMOVE SAMPLE
+  // --------------------------------------------------
 
   async removeSample(id: string): Promise<void> {
     const database = await this.openDatabase();
@@ -779,7 +849,9 @@ class PianoEngine {
       transaction.onabort = () => {
         reject(
           transaction.error ||
-            new Error("Piano sample deletion was interrupted.")
+            new Error(
+              "Piano sample deletion was interrupted."
+            )
         );
       };
     });
@@ -788,16 +860,20 @@ class PianoEngine {
     this.roundRobinCounters.clear();
   }
 
+  // --------------------------------------------------
+  // STOP ALL VOICES
+  // --------------------------------------------------
+
   stopAll(): void {
     this.pendingTokens.clear();
     this.sustainEnabled = false;
 
     for (const voice of this.activeVoices.values()) {
       try {
-        voice.source.onended = null;
-        voice.source.stop();
-        voice.source.disconnect();
-        voice.gain.disconnect();
+        voice.player.onstop = () => undefined;
+        voice.player.stop(Tone.now());
+        voice.player.dispose();
+        voice.gain.dispose();
       } catch {
         // Ignore voices that already ended.
       }

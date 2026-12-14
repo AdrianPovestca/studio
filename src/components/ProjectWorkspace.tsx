@@ -35,8 +35,26 @@ import {
   ZoomOut
 } from "lucide-react";
 
+import {
+  audioEngine,
+  createInitialPattern
+} from "../audio/AudioEngine";
+
+import type {
+  ArrangementAudioClip,
+  ArrangementTrackSettings,
+  DrumPattern
+} from "../audio/AudioEngine";
+
+import {
+  readProjectAudioSession,
+  readProjectMixerSettings,
+  saveProjectMixerSettings
+} from "../audio/ProjectSession";
+
 import AudioLab from "./AudioLab";
 import "./ProjectWorkspace.css";
+import "./ProjectWorkspace.mixer.css";
 
 type Project = {
   id: string;
@@ -64,6 +82,7 @@ type Track = {
   muted: boolean;
   solo: boolean;
   volume: number;
+  pan: number;
 };
 
 type ArrangementClip = {
@@ -73,6 +92,7 @@ type ArrangementClip = {
   name: string;
   startBar: number;
   lengthBars: number;
+  pattern?: DrumPattern;
 };
 
 type Arrangement = {
@@ -80,6 +100,8 @@ type Arrangement = {
   clips: ArrangementClip[];
   selectedTrackId: string;
 };
+
+type PlaybackState = "stopped" | "playing" | "paused";
 
 type Props = {
   project: Project;
@@ -126,8 +148,46 @@ const LIBRARY_CATEGORIES = [
   "Unsorted"
 ];
 
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
 function createId(): string {
   return crypto.randomUUID();
+}
+
+function isDrumPattern(value: unknown): value is DrumPattern {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const pattern = value as Record<string, unknown>;
+
+  const lanes: Array<keyof DrumPattern> = [
+    "kick",
+    "snare",
+    "hat"
+  ];
+
+  return lanes.every((lane) => {
+    const steps = pattern[lane];
+
+    return (
+      Array.isArray(steps) &&
+      steps.length === 16 &&
+      steps.every(
+        (step) => typeof step === "boolean"
+      )
+    );
+  });
+}
+
+function clonePattern(pattern: DrumPattern): DrumPattern {
+  return {
+    kick: [...pattern.kick],
+    snare: [...pattern.snare],
+    hat: [...pattern.hat]
+  };
 }
 
 function createDefaultArrangement(): Arrangement {
@@ -138,7 +198,8 @@ function createDefaultArrangement(): Arrangement {
       color: TRACK_COLORS[0],
       muted: false,
       solo: false,
-      volume: 85
+      volume: 85,
+      pan: 0
     },
     {
       id: createId(),
@@ -146,7 +207,8 @@ function createDefaultArrangement(): Arrangement {
       color: TRACK_COLORS[1],
       muted: false,
       solo: false,
-      volume: 85
+      volume: 85,
+      pan: 0
     },
     {
       id: createId(),
@@ -154,7 +216,8 @@ function createDefaultArrangement(): Arrangement {
       color: TRACK_COLORS[2],
       muted: false,
       solo: false,
-      volume: 85
+      volume: 85,
+      pan: 0
     },
     {
       id: createId(),
@@ -162,7 +225,8 @@ function createDefaultArrangement(): Arrangement {
       color: TRACK_COLORS[3],
       muted: false,
       solo: false,
-      volume: 85
+      volume: 85,
+      pan: 0
     }
   ];
 
@@ -187,24 +251,42 @@ function readArrangement(projectId: string): Arrangement {
         Array.isArray(parsed.clips) &&
         parsed.tracks.length > 0
       ) {
-        const tracks = parsed.tracks.map((track, index) => ({
-          ...track,
-          color:
-            track.color ||
-            TRACK_COLORS[index % TRACK_COLORS.length],
-          muted: track.muted ?? false,
-          solo: track.solo ?? false,
-          volume: track.volume ?? 85
-        }));
-
-        const clips = parsed.clips.filter(
-          (clip) =>
-            tracks.some((track) => track.id === clip.trackId) &&
-            Number.isFinite(clip.startBar) &&
-            Number.isFinite(clip.lengthBars) &&
-            clip.startBar >= 1 &&
-            clip.lengthBars >= 1
+        const tracks: Track[] = parsed.tracks.map(
+          (track, index) => ({
+            ...track,
+            color:
+              track.color ||
+              TRACK_COLORS[index % TRACK_COLORS.length],
+            muted: track.muted ?? false,
+            solo: track.solo ?? false,
+            volume:
+              typeof track.volume === "number" && Number.isFinite(track.volume)
+                ? Math.max(0, Math.min(100, track.volume))
+                : 85,
+            pan:
+              typeof track.pan === "number" && Number.isFinite(track.pan)
+                ? Math.max(-100, Math.min(100, track.pan))
+                : 0
+          })
         );
+
+        const clips: ArrangementClip[] = parsed.clips
+          .filter(
+            (clip) =>
+              tracks.some(
+                (track) => track.id === clip.trackId
+              ) &&
+              Number.isFinite(clip.startBar) &&
+              Number.isFinite(clip.lengthBars) &&
+              clip.startBar >= 1 &&
+              clip.lengthBars >= 1
+          )
+          .map((clip) => ({
+            ...clip,
+            pattern: isDrumPattern(clip.pattern)
+              ? clonePattern(clip.pattern)
+              : undefined
+          }));
 
         const selectedExists = tracks.some(
           (track) => track.id === parsed.selectedTrackId
@@ -220,7 +302,10 @@ function readArrangement(projectId: string): Arrangement {
       }
     }
   } catch (error) {
-    console.error("Could not load arrangement:", error);
+    console.error(
+      "Could not load arrangement:",
+      error
+    );
   }
 
   return createDefaultArrangement();
@@ -243,7 +328,10 @@ function getStoredAudioBlob(id: string): Promise<Blob | null> {
     const request = indexedDB.open(DB_NAME, 1);
 
     request.onerror = () => {
-      reject(request.error);
+      reject(
+        request.error ||
+          new Error("Could not open the audio library.")
+      );
     };
 
     request.onsuccess = () => {
@@ -255,8 +343,14 @@ function getStoredAudioBlob(id: string): Promise<Blob | null> {
         return;
       }
 
-      const transaction = db.transaction(STORE_NAME, "readonly");
-      const getRequest = transaction.objectStore(STORE_NAME).get(id);
+      const transaction = db.transaction(
+        STORE_NAME,
+        "readonly"
+      );
+
+      const getRequest = transaction
+        .objectStore(STORE_NAME)
+        .get(id);
 
       getRequest.onsuccess = () => {
         const result = getRequest.result as
@@ -269,7 +363,11 @@ function getStoredAudioBlob(id: string): Promise<Blob | null> {
 
       getRequest.onerror = () => {
         db.close();
-        reject(getRequest.error);
+
+        reject(
+          getRequest.error ||
+            new Error("Could not read the audio file.")
+        );
       };
     };
   });
@@ -279,7 +377,12 @@ function getWaveformPeaks(
   audioBuffer: AudioBuffer,
   peakCount = 120
 ): number[] {
+  if (audioBuffer.numberOfChannels === 0) {
+    return [];
+  }
+
   const channel = audioBuffer.getChannelData(0);
+
   const blockSize = Math.max(
     1,
     Math.floor(channel.length / peakCount)
@@ -289,12 +392,18 @@ function getWaveformPeaks(
 
   for (let i = 0; i < peakCount; i++) {
     const start = i * blockSize;
-    const end = Math.min(channel.length, start + blockSize);
+    const end = Math.min(
+      channel.length,
+      start + blockSize
+    );
 
     let peak = 0;
 
     for (let j = start; j < end; j++) {
-      peak = Math.max(peak, Math.abs(channel[j]));
+      peak = Math.max(
+        peak,
+        Math.abs(channel[j])
+      );
     }
 
     peaks.push(peak);
@@ -302,6 +411,10 @@ function getWaveformPeaks(
 
   return peaks;
 }
+
+// --------------------------------------------------
+// WAVEFORM
+// --------------------------------------------------
 
 function Waveform({
   peaks
@@ -342,6 +455,10 @@ function Waveform({
   );
 }
 
+// --------------------------------------------------
+// PROJECT WORKSPACE
+// --------------------------------------------------
+
 export default function ProjectWorkspace({
   project,
   assets,
@@ -350,7 +467,13 @@ export default function ProjectWorkspace({
   onOpenLibrary,
   onBpmChange
 }: Props) {
-  const [view, setView] = useState<"arrange" | "beat">("arrange");
+  // ------------------------------------------------
+  // STATE
+  // ------------------------------------------------
+
+  const [view, setView] = useState<"arrange" | "beat">(
+    "arrange"
+  );
 
   const [arrangement, setArrangement] = useState<Arrangement>(
     () => readArrangement(project.id)
@@ -362,43 +485,58 @@ export default function ProjectWorkspace({
 
   const [category, setCategory] = useState("All");
 
-  const [barWidth, setBarWidth] = useState(DEFAULT_BAR_WIDTH);
+  const [barWidth, setBarWidth] = useState(
+    DEFAULT_BAR_WIDTH
+  );
 
   const [clipLength, setClipLength] = useState("1");
 
-  const [selectedClipId, setSelectedClipId] = useState<string | null>(
-    null
-  );
+  const [selectedClipId, setSelectedClipId] = useState<
+    string | null
+  >(null);
 
   const [playheadBar, setPlayheadBar] = useState(1);
 
-  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackState, setPlaybackState] =
+    useState<PlaybackState>("stopped");
 
   const [bpm, setBpm] = useState(project.bpm);
 
+  const [masterVolume, setMasterVolume] = useState(
+    () => readProjectMixerSettings(project.id).masterVolume
+  );
+
   const [message, setMessage] = useState("");
 
-  const [saveStatus, setSaveStatus] = useState("Saved locally");
+  const [saveStatus, setSaveStatus] = useState(
+    "Saved locally"
+  );
 
-  const [waveforms, setWaveforms] = useState<WaveformMap>({});
+  const [waveforms, setWaveforms] = useState<WaveformMap>(
+    {}
+  );
+
+  // ------------------------------------------------
+  // REFS
+  // ------------------------------------------------
 
   const timelineScrollRef = useRef<HTMLDivElement>(null);
 
-  const audioContextRef = useRef<AudioContext | null>(null);
+  const playbackRequestRef = useRef(0);
 
-  const sourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  const waveformBufferIdsRef = useRef<Set<string>>(
+    new Set()
+  );
 
-  const playbackTokenRef = useRef(0);
-
-  const playbackStartRef = useRef(0);
-
-  const playbackEndBarRef = useRef(1);
-
-  const waveformBufferIdsRef = useRef<Set<string>>(new Set());
-
-  const clipboardRef = useRef<ArrangementClip | null>(null);
+  const clipboardRef = useRef<ArrangementClip | null>(
+    null
+  );
 
   const bpmCallbackRef = useRef(onBpmChange);
+
+  // ------------------------------------------------
+  // DERIVED DATA
+  // ------------------------------------------------
 
   const waveformKey = useMemo(
     () =>
@@ -417,7 +555,8 @@ export default function ProjectWorkspace({
 
     return assets.filter((asset) => {
       const matchesCategory =
-        category === "All" || asset.category === category;
+        category === "All" ||
+        asset.category === category;
 
       const matchesSearch =
         !query ||
@@ -432,6 +571,31 @@ export default function ProjectWorkspace({
     (clip) => clip.id === selectedClipId
   );
 
+  const trackSettings = useMemo<
+    ArrangementTrackSettings[]
+  >(
+    () =>
+      arrangement.tracks.map((track) => ({
+        id: track.id,
+        muted: track.muted,
+        solo: track.solo,
+        volume: track.volume,
+        pan: track.pan
+      })),
+    [arrangement.tracks]
+  );
+
+  const playbackLabel =
+    playbackState === "playing"
+      ? "PLAYING"
+      : playbackState === "paused"
+        ? "PAUSED"
+        : "STOPPED";
+
+  // ------------------------------------------------
+  // CALLBACKS
+  // ------------------------------------------------
+
   const publishBpmChange = useCallback(
     (projectId: string, nextBpm: number) => {
       bpmCallbackRef.current(projectId, nextBpm);
@@ -443,7 +607,9 @@ export default function ProjectWorkspace({
     bpmCallbackRef.current = onBpmChange;
   }, [onBpmChange]);
 
-  // Save the complete arrangement for this project.
+  // ------------------------------------------------
+  // SAVE ARRANGEMENT
+  // ------------------------------------------------
 
   useEffect(() => {
     const storageKey = `studio-arrangement-${project.id}`;
@@ -456,20 +622,63 @@ export default function ProjectWorkspace({
 
       setSaveStatus("Saved locally");
     } catch (error) {
-      console.error("Could not save arrangement:", error);
+      console.error(
+        "Could not save arrangement:",
+        error
+      );
+
       setSaveStatus("Save failed");
     }
   }, [arrangement, project.id]);
 
-  // Keep local tempo synchronized with project metadata.
+  // ------------------------------------------------
+  // PROJECT TEMPO
+  // ------------------------------------------------
 
   useEffect(() => {
-    if (project.bpm !== bpm) {
-      setBpm(project.bpm);
-    }
-  }, [project.bpm]);
+    setBpm(project.bpm);
+    audioEngine.setBpm(project.bpm);
+  }, [project.id, project.bpm]);
 
-  // Generate real waveform peaks for clips already on the timeline.
+  // ------------------------------------------------
+  // PROJECT MASTER MIXER
+  // ------------------------------------------------
+
+  useEffect(() => {
+    setMasterVolume(
+      readProjectMixerSettings(project.id).masterVolume
+    );
+  }, [project.id]);
+
+  useEffect(() => {
+    audioEngine.setMasterVolume(masterVolume);
+  }, [masterVolume]);
+
+  function changeMasterVolume(value: number): void {
+    if (!Number.isFinite(value)) {
+      return;
+    }
+
+    const next = Math.max(0, Math.min(100, Math.round(value)));
+    setMasterVolume(next);
+    saveProjectMixerSettings(project.id, {
+      masterVolume: next
+    });
+  }
+
+  // ------------------------------------------------
+  // LIVE TRACK MIXER
+  // ------------------------------------------------
+
+  useEffect(() => {
+    audioEngine.setArrangementTrackSettings(
+      trackSettings
+    );
+  }, [trackSettings]);
+
+  // ------------------------------------------------
+  // LOAD WAVEFORMS
+  // ------------------------------------------------
 
   useEffect(() => {
     let cancelled = false;
@@ -480,7 +689,9 @@ export default function ProjectWorkspace({
         : [];
 
       for (const assetId of ids) {
-        if (waveformBufferIdsRef.current.has(assetId)) {
+        if (
+          waveformBufferIdsRef.current.has(assetId)
+        ) {
           continue;
         }
 
@@ -529,81 +740,61 @@ export default function ProjectWorkspace({
     };
   }, [waveformKey]);
 
+  // ------------------------------------------------
+  // STOP ARRANGEMENT
+  // ------------------------------------------------
+
   function stopPlayback(): void {
-    playbackTokenRef.current++;
+    playbackRequestRef.current++;
 
-    sourcesRef.current.forEach((source) => {
-      try {
-        source.stop();
-      } catch {
-        // Source may already have stopped.
-      }
-    });
+    audioEngine.stopArrangement(true);
 
-    sourcesRef.current = [];
-
-    const context = audioContextRef.current;
-    audioContextRef.current = null;
-
-    if (context && context.state !== "closed") {
-      void context.close().catch(console.error);
-    }
-
-    setIsPlaying(false);
+    setPlaybackState("stopped");
     setPlayheadBar(1);
   }
 
-  // Clean up playback when leaving this project.
+  // ------------------------------------------------
+  // CLEANUP
+  // ------------------------------------------------
 
   useEffect(() => {
     return () => {
-      playbackTokenRef.current++;
-
-      sourcesRef.current.forEach((source) => {
-        try {
-          source.stop();
-        } catch {
-          // Source may already have stopped.
-        }
-      });
-
-      const context = audioContextRef.current;
-
-      if (context && context.state !== "closed") {
-        void context.close().catch(console.error);
-      }
+      playbackRequestRef.current++;
+      audioEngine.stopArrangement(true);
     };
   }, []);
 
-  // Animate the playhead while the arrangement is playing.
+  // ------------------------------------------------
+  // PLAYHEAD SYNCHRONIZATION
+  // ------------------------------------------------
 
   useEffect(() => {
-    if (!isPlaying) {
+    if (playbackState !== "playing") {
       return;
     }
 
     let frame = 0;
+    let cancelled = false;
 
     const updatePlayhead = () => {
-      const context = audioContextRef.current;
-
-      if (!context || context.state === "closed") {
+      if (cancelled) {
         return;
       }
 
-      const secondsPerBar = 240 / bpm;
+      const state = audioEngine.getTransportState();
 
-      const elapsed = Math.max(
-        0,
-        context.currentTime - playbackStartRef.current
-      );
-
-      const currentBar = 1 + elapsed / secondsPerBar;
-
-      if (currentBar >= playbackEndBarRef.current) {
-        stopPlayback();
+      if (state !== "started") {
+        frame = requestAnimationFrame(updatePlayhead);
         return;
       }
+
+      const position = audioEngine.getTransportPosition();
+
+      const currentBar =
+        1 +
+        position.bar +
+        position.beat / 4 +
+        position.sixteenth / 16;
 
       setPlayheadBar(currentBar);
 
@@ -612,198 +803,217 @@ export default function ProjectWorkspace({
 
     frame = requestAnimationFrame(updatePlayhead);
 
-    return () => cancelAnimationFrame(frame);
-  }, [isPlaying, bpm]);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [playbackState]);
+
+  // ------------------------------------------------
+  // START PLAYBACK
+  // ------------------------------------------------
 
   async function startPlayback(): Promise<void> {
-    if (isPlaying) {
-      stopPlayback();
-      return;
-    }
+    const requestId = ++playbackRequestRef.current;
 
-    const soloTracks = arrangement.tracks.filter(
-      (track) => track.solo
+    setMessage("Preparing arrangement...");
+
+    const playableClips = arrangement.clips.filter(
+      (clip) =>
+        Boolean(clip.assetId) ||
+        isDrumPattern(clip.pattern)
     );
-
-    const playableClips = arrangement.clips.filter((clip) => {
-      const track = arrangement.tracks.find(
-        (item) => item.id === clip.trackId
-      );
-
-      if (!track || !clip.assetId || track.muted) {
-        return false;
-      }
-
-      if (soloTracks.length > 0 && !track.solo) {
-        return false;
-      }
-
-      return track.volume > 0;
-    });
 
     if (playableClips.length === 0) {
       setMessage(
-        "Add audio samples to the timeline before starting playback."
+        "Add audio samples or create a Pattern clip before starting playback."
       );
       return;
     }
 
-    if (typeof AudioContext === "undefined") {
-      setMessage("Web Audio is not available in this browser.");
-      return;
-    }
-
-    stopPlayback();
-
-    const token = playbackTokenRef.current;
-
-    setMessage("Preparing audio...");
-
-    let context: AudioContext | null = null;
-
     try {
-      context = new AudioContext();
-      audioContextRef.current = context;
+      await audioEngine.initialize();
 
-      await context.resume();
+      if (
+        playbackRequestRef.current !== requestId
+      ) {
+        return;
+      }
 
-      const decodedClips: Array<{
-        clip: ArrangementClip;
-        track: Track;
-        buffer: AudioBuffer;
-      }> = [];
+      const decodedClips: ArrangementAudioClip[] = [];
 
       for (const clip of playableClips) {
-        if (playbackTokenRef.current !== token) {
-          await context.close();
+        if (
+          playbackRequestRef.current !== requestId
+        ) {
           return;
         }
 
-        const track = arrangement.tracks.find(
-          (item) => item.id === clip.trackId
-        );
+        // PATTERN CLIP
 
-        if (!track || !clip.assetId) {
+        if (
+          !clip.assetId &&
+          isDrumPattern(clip.pattern)
+        ) {
+          decodedClips.push({
+            id: clip.id,
+            trackId: clip.trackId,
+            startBar: clip.startBar,
+            lengthBars: clip.lengthBars,
+            pattern: clonePattern(clip.pattern)
+          });
+
           continue;
         }
 
-        try {
-          const blob = await getStoredAudioBlob(clip.assetId);
+        // AUDIO CLIP
 
-          if (!blob) {
-            continue;
-          }
-
-          const buffer = await context.decodeAudioData(
-            await blob.arrayBuffer()
-          );
-
-          decodedClips.push({
-            clip,
-            track,
-            buffer
-          });
-        } catch (error) {
-          console.error(
-            "Audio decode failed:",
-            clip.name,
-            error
-          );
+        if (!clip.assetId) {
+          continue;
         }
+
+        const blob = await getStoredAudioBlob(
+          clip.assetId
+        );
+
+        if (!blob) {
+          console.warn(
+            `Audio file not found: ${clip.name}`
+          );
+
+          continue;
+        }
+
+        const buffer =
+          await audioEngine.decodeArrangementAsset(
+            clip.assetId,
+            blob
+          );
+
+        decodedClips.push({
+          id: clip.id,
+          trackId: clip.trackId,
+          startBar: clip.startBar,
+          lengthBars: clip.lengthBars,
+          buffer
+        });
       }
 
-      if (playbackTokenRef.current !== token) {
-        await context.close();
+      if (
+        playbackRequestRef.current !== requestId
+      ) {
         return;
       }
 
       if (decodedClips.length === 0) {
-        await context.close();
-        audioContextRef.current = null;
-
-        setMessage("No playable audio files were found.");
+        setMessage(
+          "No playable audio or pattern clips were found."
+        );
         return;
       }
 
-      const secondsPerBar = 240 / bpm;
-      const scheduledStart = context.currentTime + 0.12;
-
-      const finalBar = Math.max(
-        ...decodedClips.map(
-          ({ clip }) => clip.startBar + clip.lengthBars
-        )
+      await audioEngine.startArrangement(
+        decodedClips,
+        trackSettings,
+        bpm,
+        () => {
+          if (
+            playbackRequestRef.current === requestId
+          ) {
+            setPlaybackState("stopped");
+            setPlayheadBar(1);
+          }
+        }
       );
 
-      for (const item of decodedClips) {
-        const source = context.createBufferSource();
-        const gain = context.createGain();
-
-        source.buffer = item.buffer;
-
-        gain.gain.value = Math.max(
-          0,
-          Math.min(1, item.track.volume / 100)
-        );
-
-        source.connect(gain);
-        gain.connect(context.destination);
-
-        const when =
-          scheduledStart +
-          (item.clip.startBar - 1) * secondsPerBar;
-
-        const maxDuration =
-          item.clip.lengthBars * secondsPerBar;
-
-        const duration = Math.min(
-          item.buffer.duration,
-          maxDuration
-        );
-
-        if (duration > 0) {
-          source.start(when, 0, duration);
-          sourcesRef.current.push(source);
-        }
+      if (
+        playbackRequestRef.current !== requestId
+      ) {
+        audioEngine.stopArrangement(true);
+        return;
       }
 
-      playbackStartRef.current = scheduledStart;
-      playbackEndBarRef.current = finalBar;
-
+      setPlaybackState("playing");
       setPlayheadBar(1);
-      setIsPlaying(true);
       setMessage("");
     } catch (error) {
-      console.error("Arrangement playback failed:", error);
+      console.error(
+        "Arrangement playback failed:",
+        error
+      );
 
-      if (context && context.state !== "closed") {
-        await context.close();
-      }
+      audioEngine.stopArrangement(true);
 
-      audioContextRef.current = null;
-      sourcesRef.current = [];
-
-      setIsPlaying(false);
+      setPlaybackState("stopped");
 
       setMessage(
-        "Playback failed. Check the audio files and browser permissions."
+        error instanceof Error
+          ? error.message
+          : "Playback failed. Check your audio files and browser permissions."
       );
     }
   }
+
+  // ------------------------------------------------
+  // PLAY / PAUSE / RESUME
+  // ------------------------------------------------
+
+  async function togglePlayback(): Promise<void> {
+    if (playbackState === "playing") {
+      audioEngine.pauseTransport();
+      setPlaybackState("paused");
+      return;
+    }
+
+    if (playbackState === "paused") {
+      try {
+        await audioEngine.startTransport();
+        setPlaybackState("playing");
+        setMessage("");
+      } catch (error) {
+        console.error(
+          "Could not resume playback:",
+          error
+        );
+
+        setMessage(
+          "Could not resume arrangement playback."
+        );
+      }
+
+      return;
+    }
+
+    await startPlayback();
+  }
+
+  // ------------------------------------------------
+  // TEMPO
+  // ------------------------------------------------
 
   function changeTempo(value: number): void {
     if (!Number.isFinite(value)) {
       return;
     }
 
-    const next = Math.max(40, Math.min(240, value));
+    const next = Math.max(
+      40,
+      Math.min(240, Math.round(value))
+    );
 
-    if (isPlaying) {
+    if (playbackState !== "stopped") {
       stopPlayback();
     }
 
     setBpm(next);
+    audioEngine.setBpm(next);
+
     publishBpmChange(project.id, next);
   }
+
+  // ------------------------------------------------
+  // TRACK SELECTION
+  // ------------------------------------------------
 
   function selectTrack(trackId: string): void {
     setArrangement((current) => ({
@@ -811,6 +1021,10 @@ export default function ProjectWorkspace({
       selectedTrackId: trackId
     }));
   }
+
+  // ------------------------------------------------
+  // UPDATE TRACK
+  // ------------------------------------------------
 
   function updateTrack(
     trackId: string,
@@ -826,6 +1040,10 @@ export default function ProjectWorkspace({
     }));
   }
 
+  // ------------------------------------------------
+  // ADD TRACK
+  // ------------------------------------------------
+
   function addTrack(): void {
     const index = arrangement.tracks.length;
 
@@ -835,7 +1053,8 @@ export default function ProjectWorkspace({
       color: TRACK_COLORS[index % TRACK_COLORS.length],
       muted: false,
       solo: false,
-      volume: 85
+      volume: 85,
+      pan: 0
     };
 
     setArrangement((current) => ({
@@ -855,9 +1074,15 @@ export default function ProjectWorkspace({
     });
   }
 
+  // ------------------------------------------------
+  // DELETE TRACK
+  // ------------------------------------------------
+
   function deleteTrack(trackId: string): void {
     if (arrangement.tracks.length <= 1) {
-      setMessage("A project must have at least one track.");
+      setMessage(
+        "A project must have at least one track."
+      );
       return;
     }
 
@@ -869,8 +1094,16 @@ export default function ProjectWorkspace({
       return;
     }
 
-    if (!window.confirm(`Delete "${track.name}" and its clips?`)) {
+    if (
+      !window.confirm(
+        `Delete "${track.name}" and its clips?`
+      )
+    ) {
       return;
+    }
+
+    if (playbackState !== "stopped") {
+      stopPlayback();
     }
 
     setArrangement((current) => {
@@ -894,9 +1127,14 @@ export default function ProjectWorkspace({
     setMessage("Track deleted.");
   }
 
+  // ------------------------------------------------
+  // ADD PATTERN CLIP
+  // ------------------------------------------------
+
   function addEmptyClip(): void {
     const track = arrangement.tracks.find(
-      (item) => item.id === arrangement.selectedTrackId
+      (item) =>
+        item.id === arrangement.selectedTrackId
     );
 
     if (!track) {
@@ -911,14 +1149,33 @@ export default function ProjectWorkspace({
       Math.max(1, Math.floor(playheadBar))
     );
 
+    // Read the saved Beat Lab session for this project.
+
+    const session = readProjectAudioSession(
+      project.id,
+      bpm,
+      createInitialPattern()
+    );
+
+    // Store a snapshot in this Arrangement clip.
+    // Later Beat Lab edits will not silently change
+    // a pattern that is already placed on the timeline.
+
+    const pattern = clonePattern(session.pattern);
+
     const clip: ArrangementClip = {
       id: createId(),
       trackId: track.id,
       assetId: null,
-      name: "New pattern",
+      name: "Drum Pattern",
       startBar,
-      lengthBars: length
+      lengthBars: length,
+      pattern
     };
+
+    if (playbackState !== "stopped") {
+      stopPlayback();
+    }
 
     setArrangement((current) => ({
       ...current,
@@ -926,10 +1183,15 @@ export default function ProjectWorkspace({
     }));
 
     setSelectedClipId(clip.id);
+
     setMessage(
-      "Pattern clip created. Beat Lab integration is the next step."
+      "Beat Lab pattern added. The pattern is saved inside this Arrangement clip."
     );
   }
+
+  // ------------------------------------------------
+  // ADD AUDIO ASSET TO TRACK
+  // ------------------------------------------------
 
   function addAssetToTrack(
     asset: SoundAsset,
@@ -945,6 +1207,10 @@ export default function ProjectWorkspace({
       lengthBars: 1
     };
 
+    if (playbackState !== "stopped") {
+      stopPlayback();
+    }
+
     setArrangement((current) => ({
       ...current,
       clips: [...current.clips, clip],
@@ -952,10 +1218,21 @@ export default function ProjectWorkspace({
     }));
 
     setSelectedClipId(clip.id);
-    setMessage(`${asset.name} added to the arrangement.`);
+
+    setMessage(
+      `${asset.name} added to the arrangement.`
+    );
   }
 
+  // ------------------------------------------------
+  // DELETE CLIP
+  // ------------------------------------------------
+
   function deleteClip(clipId: string): void {
+    if (playbackState !== "stopped") {
+      stopPlayback();
+    }
+
     setArrangement((current) => ({
       ...current,
       clips: current.clips.filter(
@@ -967,6 +1244,10 @@ export default function ProjectWorkspace({
     setMessage("Clip deleted.");
   }
 
+  // ------------------------------------------------
+  // DUPLICATE CLIP
+  // ------------------------------------------------
+
   function duplicateClip(clipId: string): void {
     const clip = arrangement.clips.find(
       (item) => item.id === clipId
@@ -974,6 +1255,10 @@ export default function ProjectWorkspace({
 
     if (!clip) {
       return;
+    }
+
+    if (playbackState !== "stopped") {
+      stopPlayback();
     }
 
     const nextBar = Math.min(
@@ -984,7 +1269,10 @@ export default function ProjectWorkspace({
     const duplicate: ArrangementClip = {
       ...clip,
       id: createId(),
-      startBar: nextBar
+      startBar: nextBar,
+      pattern: clip.pattern
+        ? clonePattern(clip.pattern)
+        : undefined
     };
 
     setArrangement((current) => ({
@@ -996,12 +1284,20 @@ export default function ProjectWorkspace({
     setMessage("Clip duplicated.");
   }
 
+  // ------------------------------------------------
+  // RESIZE CLIP
+  // ------------------------------------------------
+
   function handleResizeStart(
     event: ReactPointerEvent<HTMLDivElement>,
     clip: ArrangementClip
   ): void {
     event.preventDefault();
     event.stopPropagation();
+
+    if (playbackState !== "stopped") {
+      stopPlayback();
+    }
 
     const startX = event.clientX;
     const originalLength = clip.lengthBars;
@@ -1022,25 +1318,40 @@ export default function ProjectWorkspace({
         ...current,
         clips: current.clips.map((item) =>
           item.id === clip.id
-            ? { ...item, lengthBars: nextLength }
+            ? {
+                ...item,
+                lengthBars: nextLength
+              }
             : item
         )
       }));
     };
 
     const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener(
+        "pointermove",
+        onMove
+      );
+
+      window.removeEventListener(
+        "pointerup",
+        onUp
+      );
     };
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   }
 
+  // ------------------------------------------------
+  // TIMELINE DROP POSITION
+  // ------------------------------------------------
+
   function getBarFromDrop(
     event: DragEvent<HTMLDivElement>
   ): number {
-    const rectangle = event.currentTarget.getBoundingClientRect();
+    const rectangle =
+      event.currentTarget.getBoundingClientRect();
 
     const position = event.clientX - rectangle.left;
 
@@ -1053,21 +1364,41 @@ export default function ProjectWorkspace({
     );
   }
 
+  // ------------------------------------------------
+  // DRAG AUDIO ASSET
+  // ------------------------------------------------
+
   function handleAssetDragStart(
     event: DragEvent<HTMLDivElement>,
     asset: SoundAsset
   ): void {
-    event.dataTransfer.setData(ASSET_MIME, asset.id);
+    event.dataTransfer.setData(
+      ASSET_MIME,
+      asset.id
+    );
+
     event.dataTransfer.effectAllowed = "copy";
   }
+
+  // ------------------------------------------------
+  // DRAG CLIP
+  // ------------------------------------------------
 
   function handleClipDragStart(
     event: DragEvent<HTMLDivElement>,
     clip: ArrangementClip
   ): void {
-    event.dataTransfer.setData(CLIP_MIME, clip.id);
+    event.dataTransfer.setData(
+      CLIP_MIME,
+      clip.id
+    );
+
     event.dataTransfer.effectAllowed = "move";
   }
+
+  // --------------------------------------------------
+  // DROP ON TRACK
+  // --------------------------------------------------
 
   function handleTrackDrop(
     event: DragEvent<HTMLDivElement>,
@@ -1077,9 +1408,15 @@ export default function ProjectWorkspace({
 
     const startBar = getBarFromDrop(event);
 
-    const clipId = event.dataTransfer.getData(CLIP_MIME);
+    const clipId = event.dataTransfer.getData(
+      CLIP_MIME
+    );
 
     if (clipId) {
+      if (playbackState !== "stopped") {
+        stopPlayback();
+      }
+
       setArrangement((current) => ({
         ...current,
         clips: current.clips.map((clip) =>
@@ -1101,7 +1438,9 @@ export default function ProjectWorkspace({
       return;
     }
 
-    const assetId = event.dataTransfer.getData(ASSET_MIME);
+    const assetId = event.dataTransfer.getData(
+      ASSET_MIME
+    );
 
     if (assetId) {
       const asset = assets.find(
@@ -1109,16 +1448,25 @@ export default function ProjectWorkspace({
       );
 
       if (asset) {
-        addAssetToTrack(asset, trackId, startBar);
+        addAssetToTrack(
+          asset,
+          trackId,
+          startBar
+        );
       }
     }
   }
 
+  // --------------------------------------------------
+  // CLIP PREVIEW
+  // --------------------------------------------------
+
   function previewClip(clip: ArrangementClip): void {
     if (!clip.assetId) {
       setMessage(
-        "This pattern clip is not connected to Beat Lab yet."
+        "Pattern clips play through Arrangement. Use Beat Lab to edit the source pattern and add a new clip."
       );
+
       return;
     }
 
@@ -1131,7 +1479,21 @@ export default function ProjectWorkspace({
     }
   }
 
-  // Keyboard shortcuts for editing clips and playback.
+  // --------------------------------------------------
+  // VIEW SWITCHING
+  // --------------------------------------------------
+
+  function openBeatLab(): void {
+    if (playbackState !== "stopped") {
+      stopPlayback();
+    }
+
+    setView("beat");
+  }
+
+  // --------------------------------------------------
+  // KEYBOARD SHORTCUTS
+  // --------------------------------------------------
 
   useEffect(() => {
     function handleKeyboard(event: KeyboardEvent): void {
@@ -1147,21 +1509,34 @@ export default function ProjectWorkspace({
         return;
       }
 
-      const command = event.metaKey || event.ctrlKey;
+      const command =
+        event.metaKey || event.ctrlKey;
 
-      if (command && event.key.toLowerCase() === "c") {
+      if (
+        command &&
+        event.key.toLowerCase() === "c"
+      ) {
         const clip = arrangement.clips.find(
           (item) => item.id === selectedClipId
         );
 
         if (clip) {
-          clipboardRef.current = { ...clip };
+          clipboardRef.current = {
+            ...clip,
+            pattern: clip.pattern
+              ? clonePattern(clip.pattern)
+              : undefined
+          };
+
           setMessage("Clip copied.");
           event.preventDefault();
         }
       }
 
-      if (command && event.key.toLowerCase() === "v") {
+      if (
+        command &&
+        event.key.toLowerCase() === "v"
+      ) {
         const copied = clipboardRef.current;
 
         if (copied) {
@@ -1172,8 +1547,15 @@ export default function ProjectWorkspace({
             startBar: Math.min(
               BAR_COUNT - copied.lengthBars + 1,
               copied.startBar + copied.lengthBars
-            )
+            ),
+            pattern: copied.pattern
+              ? clonePattern(copied.pattern)
+              : undefined
           };
+
+          if (playbackState !== "stopped") {
+            stopPlayback();
+          }
 
           setArrangement((current) => ({
             ...current,
@@ -1195,7 +1577,8 @@ export default function ProjectWorkspace({
       }
 
       if (
-        (event.key === "Delete" || event.key === "Backspace") &&
+        (event.key === "Delete" ||
+          event.key === "Backspace") &&
         selectedClipId
       ) {
         deleteClip(selectedClipId);
@@ -1204,27 +1587,31 @@ export default function ProjectWorkspace({
 
       if (event.key === " ") {
         event.preventDefault();
-
-        if (isPlaying) {
-          stopPlayback();
-        } else {
-          void startPlayback();
-        }
+        void togglePlayback();
       }
     }
 
-    window.addEventListener("keydown", handleKeyboard);
+    window.addEventListener(
+      "keydown",
+      handleKeyboard
+    );
 
     return () => {
-      window.removeEventListener("keydown", handleKeyboard);
+      window.removeEventListener(
+        "keydown",
+        handleKeyboard
+      );
     };
   }, [
     arrangement,
     selectedClipId,
     view,
-    isPlaying,
-    bpm
+    playbackState
   ]);
+
+  // ------------------------------------------------
+  // RENDER
+  // ------------------------------------------------
 
   return (
     <section className="project-workspace">
@@ -1255,7 +1642,9 @@ export default function ProjectWorkspace({
 
           <div className="pw-project-name">
             <strong>{project.name}</strong>
-            <span>{project.genre} · {project.key}</span>
+            <span>
+              {project.genre} · {project.key}
+            </span>
           </div>
         </div>
 
@@ -1271,10 +1660,7 @@ export default function ProjectWorkspace({
         <div className="pw-transport-controls">
           <button
             className="pw-transport-button"
-            onClick={() => {
-              stopPlayback();
-              setPlayheadBar(1);
-            }}
+            onClick={stopPlayback}
             title="Return to start"
             aria-label="Return to start"
           >
@@ -1283,17 +1669,25 @@ export default function ProjectWorkspace({
 
           <button
             className={`pw-play-button ${
-              isPlaying ? "playing" : ""
+              playbackState === "playing" ? "playing" : ""
             }`}
-            onClick={() =>
-              isPlaying
-                ? stopPlayback()
-                : void startPlayback()
+            onClick={() => void togglePlayback()}
+            title={
+              playbackState === "playing"
+                ? "Pause arrangement"
+                : playbackState === "paused"
+                  ? "Resume arrangement"
+                  : "Play arrangement"
             }
-            title={isPlaying ? "Stop arrangement" : "Play arrangement"}
-            aria-label={isPlaying ? "Stop arrangement" : "Play arrangement"}
+            aria-label={
+              playbackState === "playing"
+                ? "Pause arrangement"
+                : playbackState === "paused"
+                  ? "Resume arrangement"
+                  : "Play arrangement"
+            }
           >
-            {isPlaying ? (
+            {playbackState === "playing" ? (
               <Pause size={18} fill="currentColor" />
             ) : (
               <Play size={18} fill="currentColor" />
@@ -1345,23 +1739,43 @@ export default function ProjectWorkspace({
 
         <div className="pw-transport-spacer" />
 
+        <div className="pw-master-control">
+          <span>MASTER</span>
+          <Volume2 size={13} />
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={masterVolume}
+            onChange={(event) =>
+              changeMasterVolume(Number(event.target.value))
+            }
+            aria-label="Master volume"
+            title={`Master volume ${masterVolume}%`}
+          />
+          <strong>{masterVolume}%</strong>
+        </div>
+
         <div className="pw-position-display">
           <span>POSITION</span>
           <strong>
             BAR{" "}
             {String(
-              Math.max(1, Math.floor(playheadBar))
+              Math.max(
+                1,
+                Math.floor(playheadBar)
+              )
             ).padStart(2, "0")}
           </strong>
         </div>
 
         <div
           className={`pw-playback-indicator ${
-            isPlaying ? "active" : ""
+            playbackState !== "stopped" ? "active" : ""
           }`}
         >
           <span />
-          {isPlaying ? "PLAYING" : "STOPPED"}
+          {playbackLabel}
         </div>
       </section>
 
@@ -1370,7 +1784,9 @@ export default function ProjectWorkspace({
       <div className="pw-workspace-toolbar">
         <nav className="pw-tabs">
           <button
-            className={view === "arrange" ? "active" : ""}
+            className={
+              view === "arrange" ? "active" : ""
+            }
             onClick={() => setView("arrange")}
           >
             <AudioWaveform size={16} />
@@ -1378,8 +1794,10 @@ export default function ProjectWorkspace({
           </button>
 
           <button
-            className={view === "beat" ? "active" : ""}
-            onClick={() => setView("beat")}
+            className={
+              view === "beat" ? "active" : ""
+            }
+            onClick={openBeatLab}
           >
             <Music2 size={16} />
             Beat Lab
@@ -1415,6 +1833,7 @@ export default function ProjectWorkspace({
             <button
               className="pw-action-button primary"
               onClick={addEmptyClip}
+              title="Add the saved Beat Lab pattern to the selected track"
             >
               <Plus size={15} />
               Pattern
@@ -1438,7 +1857,8 @@ export default function ProjectWorkspace({
             <span className="pw-zoom-value">
               {Math.round(
                 (barWidth / DEFAULT_BAR_WIDTH) * 100
-              )}%
+              )}
+              %
             </span>
 
             <button
@@ -1458,7 +1878,7 @@ export default function ProjectWorkspace({
 
             <button
               className="pw-icon-action"
-              disabled={!selectedClipId}
+              disabled={!selectedClip}
               onClick={() => {
                 if (selectedClipId) {
                   duplicateClip(selectedClipId);
@@ -1472,7 +1892,7 @@ export default function ProjectWorkspace({
 
             <button
               className="pw-icon-action danger"
-              disabled={!selectedClipId}
+              disabled={!selectedClip}
               onClick={() => {
                 if (selectedClipId) {
                   deleteClip(selectedClipId);
@@ -1492,7 +1912,9 @@ export default function ProjectWorkspace({
       {view === "arrange" && (
         <div
           className={`pw-main-layout ${
-            libraryOpen ? "library-open" : "library-closed"
+            libraryOpen
+              ? "library-open"
+              : "library-closed"
           }`}
         >
           <main className="pw-arrangement-panel">
@@ -1505,7 +1927,9 @@ export default function ProjectWorkspace({
 
                 <strong>
                   {arrangement.tracks.length} tracks
-                  <span className="pw-heading-separator">/</span>
+                  <span className="pw-heading-separator">
+                    /
+                  </span>
                   {arrangement.clips.length} clips
                 </strong>
               </div>
@@ -1528,8 +1952,6 @@ export default function ProjectWorkspace({
                 </button>
               </div>
             )}
-
-            {/* THIS AREA SCROLLS VERTICALLY AND HORIZONTALLY */}
 
             <div
               className="pw-timeline-scroll"
@@ -1585,9 +2007,11 @@ export default function ProjectWorkspace({
                 {/* TRACK ROWS */}
 
                 {arrangement.tracks.map((track) => {
-                  const trackClips = arrangement.clips.filter(
-                    (clip) => clip.trackId === track.id
-                  );
+                  const trackClips =
+                    arrangement.clips.filter(
+                      (clip) =>
+                        clip.trackId === track.id
+                    );
 
                   return (
                     <div
@@ -1608,11 +2032,15 @@ export default function ProjectWorkspace({
 
                       <div
                         className="pw-track-controls"
-                        onClick={() => selectTrack(track.id)}
+                        onClick={() =>
+                          selectTrack(track.id)
+                        }
                       >
                         <div
                           className="pw-track-color"
-                          style={{ background: track.color }}
+                          style={{
+                            background: track.color
+                          }}
                         />
 
                         <div className="pw-track-control-content">
@@ -1649,7 +2077,9 @@ export default function ProjectWorkspace({
 
                             <button
                               className={`pw-mixer-button ${
-                                track.solo ? "solo-active" : ""
+                                track.solo
+                                  ? "solo-active"
+                                  : ""
                               }`}
                               onClick={(event) => {
                                 event.stopPropagation();
@@ -1673,7 +2103,9 @@ export default function ProjectWorkspace({
                               value={track.volume}
                               onChange={(event) =>
                                 updateTrack(track.id, {
-                                  volume: Number(event.target.value)
+                                  volume: Number(
+                                    event.target.value
+                                  )
                                 })
                               }
                               onClick={(event) =>
@@ -1694,6 +2126,34 @@ export default function ProjectWorkspace({
                               <Trash2 size={13} />
                             </button>
                           </div>
+
+                          <div className="pw-track-pan-row">
+                            <span>PAN</span>
+                            <input
+                              type="range"
+                              min="-100"
+                              max="100"
+                              step="1"
+                              value={track.pan}
+                              onChange={(event) =>
+                                updateTrack(track.id, {
+                                  pan: Number(event.target.value)
+                                })
+                              }
+                              onClick={(event) =>
+                                event.stopPropagation()
+                              }
+                              aria-label={`${track.name} pan`}
+                              title={`${track.name} pan: ${track.pan}`}
+                            />
+                            <strong>
+                              {track.pan === 0
+                                ? "C"
+                                : track.pan < 0
+                                  ? `${Math.abs(track.pan)}L`
+                                  : `${track.pan}R`}
+                            </strong>
+                          </div>
                         </div>
                       </div>
 
@@ -1702,26 +2162,36 @@ export default function ProjectWorkspace({
                       <div
                         className="pw-track-lane"
                         style={{
-                          width: `${BAR_COUNT * barWidth}px`,
+                          width: `${
+                            BAR_COUNT * barWidth
+                          }px`,
                           backgroundImage: `repeating-linear-gradient(to right, transparent 0, transparent ${
                             barWidth - 1
                           }px, #303a3d ${
                             barWidth - 1
                           }px, #303a3d ${barWidth}px)`
                         }}
-                        onClick={() => selectTrack(track.id)}
+                        onClick={() =>
+                          selectTrack(track.id)
+                        }
                         onDragOver={(event) => {
                           event.preventDefault();
-                          event.dataTransfer.dropEffect = "copy";
+                          event.dataTransfer.dropEffect =
+                            "copy";
                         }}
                         onDrop={(event) =>
-                          handleTrackDrop(event, track.id)
+                          handleTrackDrop(
+                            event,
+                            track.id
+                          )
                         }
                       >
                         <div
                           className="pw-lane-grid"
                           style={{
-                            width: `${BAR_COUNT * barWidth}px`,
+                            width: `${
+                              BAR_COUNT * barWidth
+                            }px`,
                             backgroundImage: `repeating-linear-gradient(to right, transparent 0, transparent ${
                               barWidth * 4 - 1
                             }px, rgba(143, 159, 163, .24) ${
@@ -1731,6 +2201,8 @@ export default function ProjectWorkspace({
                             }px)`
                           }}
                         />
+
+                        {/* CLIPS */}
 
                         {trackClips.map((clip) => (
                           <div
@@ -1746,7 +2218,10 @@ export default function ProjectWorkspace({
                             key={clip.id}
                             draggable
                             onDragStart={(event) =>
-                              handleClipDragStart(event, clip)
+                              handleClipDragStart(
+                                event,
+                                clip
+                              )
                             }
                             onClick={(event) => {
                               event.stopPropagation();
@@ -1755,10 +2230,14 @@ export default function ProjectWorkspace({
                             }}
                             style={{
                               left: `${
-                                (clip.startBar - 1) * barWidth + 4
+                                (clip.startBar - 1) *
+                                  barWidth +
+                                4
                               }px`,
                               width: `${
-                                clip.lengthBars * barWidth - 8
+                                clip.lengthBars *
+                                  barWidth -
+                                8
                               }px`,
                               borderLeftColor: track.color
                             }}
@@ -1771,12 +2250,16 @@ export default function ProjectWorkspace({
 
                             {clip.assetId ? (
                               <Waveform
-                                peaks={waveforms[clip.assetId]}
+                                peaks={
+                                  waveforms[clip.assetId]
+                                }
                               />
                             ) : (
                               <div className="pw-pattern-preview">
                                 <AudioWaveform size={24} />
-                                PATTERN
+                                {clip.pattern
+                                  ? "DRUM PATTERN"
+                                  : "EMPTY PATTERN"}
                               </div>
                             )}
 
@@ -1818,7 +2301,10 @@ export default function ProjectWorkspace({
                             <div
                               className="pw-clip-resize"
                               onPointerDown={(event) =>
-                                handleResizeStart(event, clip)
+                                handleResizeStart(
+                                  event,
+                                  clip
+                                )
                               }
                               title="Drag to resize clip"
                             />
@@ -1846,7 +2332,7 @@ export default function ProjectWorkspace({
             </div>
 
             <div className="pw-arrangement-footer">
-              <span>Space: Play / Stop</span>
+              <span>Space: Play / Pause</span>
               <span>Ctrl / Cmd + D: Duplicate</span>
               <span>
                 Drag samples to add · Drag clips to move · Drag edge to resize
@@ -1854,7 +2340,7 @@ export default function ProjectWorkspace({
             </div>
           </main>
 
-          {/* LIBRARY DRAWER */}
+          {/* SOUND LIBRARY */}
 
           {libraryOpen && (
             <aside className="pw-sound-browser">
@@ -1865,12 +2351,16 @@ export default function ProjectWorkspace({
 
                 <div>
                   <strong>Sound Library</strong>
-                  <span>{assets.length} imported sounds</span>
+                  <span>
+                    {assets.length} imported sounds
+                  </span>
                 </div>
 
                 <button
                   className="pw-library-close"
-                  onClick={() => setLibraryOpen(false)}
+                  onClick={() =>
+                    setLibraryOpen(false)
+                  }
                   title="Close library"
                   aria-label="Close library"
                 >
@@ -1883,7 +2373,9 @@ export default function ProjectWorkspace({
 
                 <input
                   value={search}
-                  onChange={(event) => setSearch(event.target.value)}
+                  onChange={(event) =>
+                    setSearch(event.target.value)
+                  }
                   placeholder="Search sounds..."
                 />
               </div>
@@ -1897,8 +2389,13 @@ export default function ProjectWorkspace({
                   aria-label="Filter sound category"
                 >
                   {LIBRARY_CATEGORIES.map((item) => (
-                    <option key={item} value={item}>
-                      {item === "All" ? "All categories" : item}
+                    <option
+                      key={item}
+                      value={item}
+                    >
+                      {item === "All"
+                        ? "All categories"
+                        : item}
                     </option>
                   ))}
                 </select>
@@ -1912,7 +2409,10 @@ export default function ProjectWorkspace({
                       key={asset.id}
                       draggable
                       onDragStart={(event) =>
-                        handleAssetDragStart(event, asset)
+                        handleAssetDragStart(
+                          event,
+                          asset
+                        )
                       }
                     >
                       <div className="pw-sound-drag">
@@ -1929,7 +2429,8 @@ export default function ProjectWorkspace({
                         </strong>
 
                         <span>
-                          {asset.category} · {formatSize(asset.size)}
+                          {asset.category} ·{" "}
+                          {formatSize(asset.size)}
                         </span>
                       </div>
 
@@ -1978,16 +2479,26 @@ export default function ProjectWorkspace({
             </aside>
           )}
 
-          {/* VS CODE-STYLE ACTIVITY BAR */}
+          {/* ACTIVITY BAR */}
 
           <aside className="pw-activity-bar">
             <button
               className={`pw-activity-button ${
                 libraryOpen ? "active" : ""
               }`}
-              onClick={() => setLibraryOpen((current) => !current)}
-              title={libraryOpen ? "Close Sound Library" : "Open Sound Library"}
-              aria-label={libraryOpen ? "Close Sound Library" : "Open Sound Library"}
+              onClick={() =>
+                setLibraryOpen((current) => !current)
+              }
+              title={
+                libraryOpen
+                  ? "Close Sound Library"
+                  : "Open Sound Library"
+              }
+              aria-label={
+                libraryOpen
+                  ? "Close Sound Library"
+                  : "Open Sound Library"
+              }
               aria-pressed={libraryOpen}
             >
               <Library size={19} />
@@ -1997,7 +2508,7 @@ export default function ProjectWorkspace({
 
             <button
               className="pw-activity-button"
-              onClick={() => setView("beat")}
+              onClick={openBeatLab}
               title="Open Beat Lab"
               aria-label="Open Beat Lab"
             >
@@ -2006,7 +2517,9 @@ export default function ProjectWorkspace({
 
             <button
               className="pw-activity-button"
-              onClick={() => setLibraryOpen(true)}
+              onClick={() =>
+                setLibraryOpen(true)
+              }
               title="Browse sounds"
               aria-label="Browse sounds"
             >
@@ -2036,7 +2549,7 @@ export default function ProjectWorkspace({
 
           <AudioLab
             projectId={project.id}
-            initialBpm={project.bpm}
+            initialBpm={bpm}
             onBpmChange={publishBpmChange}
           />
         </div>
