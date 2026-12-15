@@ -1,5 +1,16 @@
-
 import * as Tone from "tone";
+
+import {
+  getStudioAudioBlob,
+  initializeStudioLibrary,
+  listDrumSampleMappings,
+  registerDrumSample,
+  removeDrumSampleMapping
+} from "./StudioLibrary";
+
+import type {
+  StudioDrumSampleMapping
+} from "./StudioLibrary";
 
 export type DrumLane = "kick" | "snare" | "hat";
 
@@ -30,12 +41,9 @@ export interface AudioSampleAsset {
   createdAt: string;
 }
 
-interface StoredAudioSample extends AudioSampleAsset {
-  blob: Blob;
-}
-
 interface LoadedAudioSample {
   asset: AudioSampleAsset;
+  assetId: string;
   buffer: AudioBuffer;
 }
 
@@ -44,12 +52,9 @@ export interface SampleImportResult {
   skipped: string[];
 }
 
-const DATABASE_NAME = "studio-sample-bank";
-const DATABASE_VERSION = 1;
-const STORE_NAME = "drum-samples";
 const MAX_FILE_SIZE = 60 * 1024 * 1024;
 
-const SUPPORTED_EXTENSIONS = [
+const SUPPORTED_EXTENSIONS = new Set([
   "wav",
   "wave",
   "aif",
@@ -57,127 +62,54 @@ const SUPPORTED_EXTENSIONS = [
   "mp3",
   "ogg",
   "m4a"
-];
+]);
 
 class SampleEngine {
-  private databasePromise: Promise<IDBDatabase> | null = null;
-
   private output: Tone.Limiter | null = null;
 
-  private loadedSamples = new Map<string, LoadedAudioSample>();
+  private loadedSamples = new Map<
+    string,
+    LoadedAudioSample
+  >();
+
+  private buffersByAssetId = new Map<
+    string,
+    AudioBuffer
+  >();
 
   private roundRobinCounters = new Map<string, number>();
+
+  private loadingPromise: Promise<{
+    loaded: number;
+    failed: number;
+  }> | null = null;
 
   setOutput(output: Tone.Limiter): void {
     this.output = output;
   }
 
-  private openDatabase(): Promise<IDBDatabase> {
-    if (this.databasePromise) {
-      return this.databasePromise;
-    }
-
-    this.databasePromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open(
-        DATABASE_NAME,
-        DATABASE_VERSION
-      );
-
-      request.onupgradeneeded = () => {
-        const database = request.result;
-
-        if (!database.objectStoreNames.contains(STORE_NAME)) {
-          database.createObjectStore(STORE_NAME, {
-            keyPath: "id"
-          });
-        }
-      };
-
-      request.onsuccess = () => {
-        resolve(request.result);
-      };
-
-      request.onerror = () => {
-        this.databasePromise = null;
-
-        reject(
-          request.error ||
-            new Error("Could not open sample database.")
-        );
-      };
-    });
-
-    return this.databasePromise;
-  }
-
-  private async readStoredSamples(): Promise<StoredAudioSample[]> {
-    const database = await this.openDatabase();
-
-    return new Promise((resolve, reject) => {
-      const transaction = database.transaction(
-        STORE_NAME,
-        "readonly"
-      );
-
-      const request = transaction
-        .objectStore(STORE_NAME)
-        .getAll();
-
-      request.onsuccess = () => {
-        resolve(request.result as StoredAudioSample[]);
-      };
-
-      request.onerror = () => {
-        reject(
-          request.error ||
-            new Error("Could not read samples.")
-        );
-      };
-    });
-  }
-
-  private async writeSamples(
-    samples: StoredAudioSample[]
-  ): Promise<void> {
-    const database = await this.openDatabase();
-
-    return new Promise((resolve, reject) => {
-      const transaction = database.transaction(
-        STORE_NAME,
-        "readwrite"
-      );
-
-      const store = transaction.objectStore(STORE_NAME);
-
-      for (const sample of samples) {
-        store.put(sample);
-      }
-
-      transaction.oncomplete = () => {
-        resolve();
-      };
-
-      transaction.onerror = () => {
-        reject(
-          transaction.error ||
-            new Error("Could not save samples.")
-        );
-      };
-
-      transaction.onabort = () => {
-        reject(
-          transaction.error ||
-            new Error("Sample import was interrupted.")
-        );
-      };
-    });
+  private toPublicAsset(
+    mapping: StudioDrumSampleMapping
+  ): AudioSampleAsset {
+    return {
+      id: mapping.id,
+      lane: mapping.lane,
+      name: mapping.name,
+      mimeType: mapping.mimeType,
+      size: mapping.size,
+      velocityMin: mapping.velocityMin,
+      velocityMax: mapping.velocityMax,
+      createdAt: mapping.createdAt
+    };
   }
 
   async listSamples(): Promise<AudioSampleAsset[]> {
-    const stored = await this.readStoredSamples();
+    await initializeStudioLibrary();
 
-    return stored
-      .map(({ blob: _blob, ...metadata }) => metadata)
+    const mappings = await listDrumSampleMappings();
+
+    return mappings
+      .map((mapping) => this.toPublicAsset(mapping))
       .sort((a, b) => {
         if (a.lane !== b.lane) {
           return a.lane.localeCompare(b.lane);
@@ -195,34 +127,75 @@ class SampleEngine {
       throw new Error("Sample output is not initialized.");
     }
 
-    const storedSamples = await this.readStoredSamples();
+    if (this.loadingPromise) {
+      return this.loadingPromise;
+    }
+
+    this.loadingPromise = this.loadSavedSamplesInternal();
+
+    try {
+      return await this.loadingPromise;
+    } finally {
+      this.loadingPromise = null;
+    }
+  }
+
+  private async loadSavedSamplesInternal(): Promise<{
+    loaded: number;
+    failed: number;
+  }> {
+    await initializeStudioLibrary();
+
+    const mappings = await listDrumSampleMappings();
 
     let loaded = 0;
     let failed = 0;
 
-    for (const stored of storedSamples) {
-      if (this.loadedSamples.has(stored.id)) {
+    for (const mapping of mappings) {
+      if (this.loadedSamples.has(mapping.id)) {
         continue;
       }
 
       try {
-        const arrayBuffer = await stored.blob.arrayBuffer();
-
-        const buffer = await Tone.getContext().decodeAudioData(
-          arrayBuffer
+        let buffer = this.buffersByAssetId.get(
+          mapping.assetId
         );
 
-        const { blob: _blob, ...asset } = stored;
+        if (!buffer) {
+          const blob = await getStudioAudioBlob(
+            mapping.assetId
+          );
 
-        this.loadedSamples.set(stored.id, {
+          if (!blob) {
+            throw new Error(
+              `Audio asset not found: ${mapping.assetId}`
+            );
+          }
+
+          const bytes = await blob.arrayBuffer();
+
+          buffer = await Tone.getContext().decodeAudioData(
+            bytes
+          );
+
+          this.buffersByAssetId.set(
+            mapping.assetId,
+            buffer
+          );
+        }
+
+        const asset = this.toPublicAsset(mapping);
+
+        this.loadedSamples.set(mapping.id, {
           asset,
+          assetId: mapping.assetId,
           buffer
         });
 
         loaded++;
       } catch (error) {
         console.warn(
-          `Could not decode sample: ${stored.name}`,
+          `Could not load drum sample "${mapping.name}":`,
           error
         );
 
@@ -242,15 +215,24 @@ class SampleEngine {
       throw new Error("Audio engine is not initialized.");
     }
 
+    if (
+      lane !== "kick" &&
+      lane !== "snare" &&
+      lane !== "hat"
+    ) {
+      throw new Error("Invalid drum lane.");
+    }
+
     const range = VELOCITY_RANGES[rangeId];
 
     if (!range) {
       throw new Error("Invalid velocity range.");
     }
 
-    const storedSamples: StoredAudioSample[] = [];
-    const decodedSamples: LoadedAudioSample[] = [];
+    await initializeStudioLibrary();
+
     const skipped: string[] = [];
+    let imported = 0;
 
     for (const file of files) {
       const extension = file.name
@@ -260,64 +242,77 @@ class SampleEngine {
 
       if (
         !extension ||
-        !SUPPORTED_EXTENSIONS.includes(extension)
+        !SUPPORTED_EXTENSIONS.has(extension)
       ) {
-        skipped.push(file.name);
+        skipped.push(`${file.name} (unsupported format)`);
         continue;
       }
 
-      if (file.size === 0 || file.size > MAX_FILE_SIZE) {
-        skipped.push(file.name);
+      if (
+        file.size === 0 ||
+        file.size > MAX_FILE_SIZE
+      ) {
+        skipped.push(
+          `${file.name} (empty or larger than 60 MB)`
+        );
         continue;
       }
 
       try {
-        const arrayBuffer = await file.arrayBuffer();
+        const bytes = await file.arrayBuffer();
 
         const buffer = await Tone.getContext().decodeAudioData(
-          arrayBuffer
+          bytes
         );
 
-        const asset: AudioSampleAsset = {
-          id: crypto.randomUUID(),
+        const createdAt = new Date().toISOString();
+
+        const result = await registerDrumSample(file, {
           lane,
           name: file.name,
           mimeType: file.type || "audio/wav",
-          size: file.size,
           velocityMin: range.min,
           velocityMax: range.max,
-          createdAt: new Date().toISOString()
-        };
-
-        storedSamples.push({
-          ...asset,
-          blob: file
+          createdAt
         });
 
-        decodedSamples.push({
+        if (!result.created) {
+          skipped.push(
+            `${file.name} (already installed in this lane and velocity layer)`
+          );
+          continue;
+        }
+
+        const asset = this.toPublicAsset(
+          result.mapping
+        );
+
+        this.buffersByAssetId.set(
+          result.mapping.assetId,
+          buffer
+        );
+
+        this.loadedSamples.set(asset.id, {
           asset,
+          assetId: result.mapping.assetId,
           buffer
         });
+
+        imported++;
       } catch (error) {
         console.warn(
-          `Could not decode ${file.name}`,
+          `Could not import drum sample "${file.name}":`,
           error
         );
 
-        skipped.push(file.name);
-      }
-    }
-
-    if (storedSamples.length > 0) {
-      await this.writeSamples(storedSamples);
-
-      for (const sample of decodedSamples) {
-        this.loadedSamples.set(sample.asset.id, sample);
+        skipped.push(
+          `${file.name} (could not decode or save)`
+        );
       }
     }
 
     return {
-      imported: storedSamples.length,
+      imported,
       skipped
     };
   }
@@ -328,7 +323,9 @@ class SampleEngine {
   ): LoadedAudioSample | null {
     const laneSamples = Array.from(
       this.loadedSamples.values()
-    ).filter((sample) => sample.asset.lane === lane);
+    ).filter(
+      (sample) => sample.asset.lane === lane
+    );
 
     if (laneSamples.length === 0) {
       return null;
@@ -466,7 +463,10 @@ class SampleEngine {
     time: number,
     trackOutput?: Tone.Gain
   ): boolean {
-    const selected = this.selectSample(lane, velocity);
+    const selected = this.selectSample(
+      lane,
+      velocity
+    );
 
     if (!selected) {
       return false;
@@ -498,35 +498,28 @@ class SampleEngine {
   }
 
   async removeSample(id: string): Promise<void> {
-    const database = await this.openDatabase();
+    const sample = this.loadedSamples.get(id);
 
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(
-        STORE_NAME,
-        "readwrite"
-      );
-
-      transaction.objectStore(STORE_NAME).delete(id);
-
-      transaction.oncomplete = () => resolve();
-
-      transaction.onerror = () => {
-        reject(
-          transaction.error ||
-            new Error("Could not delete sample.")
-        );
-      };
-
-      transaction.onabort = () => {
-        reject(
-          transaction.error ||
-            new Error("Sample deletion was interrupted.")
-        );
-      };
-    });
+    await removeDrumSampleMapping(id);
 
     this.loadedSamples.delete(id);
     this.roundRobinCounters.clear();
+
+    if (sample) {
+      const remainingMappings =
+        await listDrumSampleMappings();
+
+      const stillUsed = remainingMappings.some(
+        (mapping) =>
+          mapping.assetId === sample.assetId
+      );
+
+      if (!stillUsed) {
+        this.buffersByAssetId.delete(
+          sample.assetId
+        );
+      }
+    }
   }
 }
 

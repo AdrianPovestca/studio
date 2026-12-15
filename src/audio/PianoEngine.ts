@@ -2,6 +2,18 @@ import * as Tone from "tone";
 
 import { getMasterLimiter } from "./AudioMaster";
 
+import {
+  getStudioAudioBlob,
+  initializeStudioLibrary,
+  listPianoSampleMappings,
+  registerPianoSample,
+  removePianoSampleMapping
+} from "./StudioLibrary";
+
+import type {
+  StudioPianoSampleMapping
+} from "./StudioLibrary";
+
 export type PianoVelocityLayer =
   | "full"
   | "soft"
@@ -19,12 +31,9 @@ export interface PianoSampleAsset {
   createdAt: string;
 }
 
-interface StoredPianoSample extends PianoSampleAsset {
-  blob: Blob;
-}
-
 interface LoadedPianoSample {
   asset: PianoSampleAsset;
+  assetId: string;
   buffer: AudioBuffer;
 }
 
@@ -60,9 +69,6 @@ const NOTE_NAMES = [
   "F#", "G", "G#", "A", "A#", "B"
 ];
 
-const DATABASE_NAME = "studio-piano-sampler";
-const DATABASE_VERSION = 1;
-const STORE_NAME = "piano-samples";
 const MAX_FILE_SIZE = 80 * 1024 * 1024;
 
 const SUPPORTED_EXTENSIONS = new Set([
@@ -143,14 +149,32 @@ function distanceToRange(
   return 0;
 }
 
-class PianoEngine {
-  private databasePromise: Promise<IDBDatabase> | null = null;
+function toPublicAsset(
+  mapping: StudioPianoSampleMapping
+): PianoSampleAsset {
+  return {
+    id: mapping.id,
+    name: mapping.name,
+    mimeType: mapping.mimeType,
+    size: mapping.size,
+    rootMidi: mapping.rootMidi,
+    velocityMin: mapping.velocityMin,
+    velocityMax: mapping.velocityMax,
+    createdAt: mapping.createdAt
+  };
+}
 
+class PianoEngine {
   private masterGain: Tone.Gain | null = null;
 
   private loadedSamples = new Map<
     string,
     LoadedPianoSample
+  >();
+
+  private buffersByAssetId = new Map<
+    string,
+    AudioBuffer
   >();
 
   private roundRobinCounters = new Map<string, number>();
@@ -196,143 +220,22 @@ class PianoEngine {
   }
 
   // --------------------------------------------------
-  // INDEXEDDB
+  // SAMPLE METADATA
   // --------------------------------------------------
 
-  private openDatabase(): Promise<IDBDatabase> {
-    if (this.databasePromise) {
-      return this.databasePromise;
-    }
+  async getSamples(): Promise<PianoSampleAsset[]> {
+    await initializeStudioLibrary();
 
-    this.databasePromise = new Promise<IDBDatabase>(
-      (resolve, reject) => {
-        if (typeof indexedDB === "undefined") {
-          reject(
-            new Error(
-              "This browser does not support local sample storage."
-            )
-          );
+    const mappings = await listPianoSampleMappings();
 
-          return;
-        }
-
-        const request = indexedDB.open(
-          DATABASE_NAME,
-          DATABASE_VERSION
-        );
-
-        request.onupgradeneeded = () => {
-          const database = request.result;
-
-          if (!database.objectStoreNames.contains(STORE_NAME)) {
-            database.createObjectStore(STORE_NAME, {
-              keyPath: "id"
-            });
-          }
-        };
-
-        request.onsuccess = () => {
-          const database = request.result;
-
-          database.onversionchange = () => {
-            database.close();
-          };
-
-          resolve(database);
-        };
-
-        request.onerror = () => {
-          reject(
-            request.error ||
-              new Error(
-                "Could not open the piano sample database."
-              )
-          );
-        };
-
-        request.onblocked = () => {
-          reject(
-            new Error(
-              "The piano sample database is blocked by another browser tab."
-            )
-          );
-        };
-      }
-    ).catch((error: unknown) => {
-      this.databasePromise = null;
-      throw error;
-    });
-
-    return this.databasePromise;
-  }
-
-  private async readStoredSamples(): Promise<
-    StoredPianoSample[]
-  > {
-    const database = await this.openDatabase();
-
-    return new Promise((resolve, reject) => {
-      const transaction = database.transaction(
-        STORE_NAME,
-        "readonly"
+    return mappings
+      .map(toPublicAsset)
+      .sort(
+        (a, b) =>
+          a.rootMidi - b.rootMidi ||
+          a.velocityMin - b.velocityMin ||
+          a.name.localeCompare(b.name)
       );
-
-      const request = transaction
-        .objectStore(STORE_NAME)
-        .getAll();
-
-      request.onsuccess = () => {
-        resolve(
-          request.result as StoredPianoSample[]
-        );
-      };
-
-      request.onerror = () => {
-        reject(
-          request.error ||
-            new Error("Could not read piano samples.")
-        );
-      };
-    });
-  }
-
-  private async writeSamples(
-    samples: StoredPianoSample[]
-  ): Promise<void> {
-    const database = await this.openDatabase();
-
-    return new Promise((resolve, reject) => {
-      const transaction = database.transaction(
-        STORE_NAME,
-        "readwrite"
-      );
-
-      const store = transaction.objectStore(STORE_NAME);
-
-      for (const sample of samples) {
-        store.put(sample);
-      }
-
-      transaction.oncomplete = () => {
-        resolve();
-      };
-
-      transaction.onerror = () => {
-        reject(
-          transaction.error ||
-            new Error("Could not save piano samples.")
-        );
-      };
-
-      transaction.onabort = () => {
-        reject(
-          transaction.error ||
-            new Error(
-              "Piano sample import was interrupted."
-            )
-        );
-      };
-    });
   }
 
   // --------------------------------------------------
@@ -358,50 +261,55 @@ class PianoEngine {
   }
 
   private async loadSavedSamples(): Promise<void> {
-    const storedSamples = await this.readStoredSamples();
+    await initializeStudioLibrary();
 
-    for (const stored of storedSamples) {
-      if (this.loadedSamples.has(stored.id)) {
+    const mappings = await listPianoSampleMappings();
+
+    for (const mapping of mappings) {
+      if (this.loadedSamples.has(mapping.id)) {
         continue;
       }
 
       try {
-        const bytes = await stored.blob.arrayBuffer();
-
-        const buffer = await Tone.getContext().decodeAudioData(
-          bytes.slice(0)
+        let buffer = this.buffersByAssetId.get(
+          mapping.assetId
         );
 
-        const { blob: _blob, ...asset } = stored;
+        if (!buffer) {
+          const blob = await getStudioAudioBlob(
+            mapping.assetId
+          );
 
-        this.loadedSamples.set(stored.id, {
-          asset,
+          if (!blob) {
+            throw new Error(
+              `Audio asset not found: ${mapping.assetId}`
+            );
+          }
+
+          const bytes = await blob.arrayBuffer();
+
+          buffer = await Tone.getContext().decodeAudioData(
+            bytes
+          );
+
+          this.buffersByAssetId.set(
+            mapping.assetId,
+            buffer
+          );
+        }
+
+        this.loadedSamples.set(mapping.id, {
+          asset: toPublicAsset(mapping),
+          assetId: mapping.assetId,
           buffer
         });
       } catch (error) {
         console.warn(
-          `Could not decode saved piano sample: ${stored.name}`,
+          `Could not load saved piano sample "${mapping.name}":`,
           error
         );
       }
     }
-  }
-
-  // --------------------------------------------------
-  // SAMPLE LIST
-  // --------------------------------------------------
-
-  async getSamples(): Promise<PianoSampleAsset[]> {
-    const stored = await this.readStoredSamples();
-
-    return stored
-      .map(({ blob: _blob, ...asset }) => asset)
-      .sort(
-        (a, b) =>
-          a.rootMidi - b.rootMidi ||
-          a.velocityMin - b.velocityMin ||
-          a.name.localeCompare(b.name)
-      );
   }
 
   // --------------------------------------------------
@@ -432,11 +340,9 @@ class PianoEngine {
 
     await this.ensureReady();
 
-    const storedSamples: StoredPianoSample[] = [];
-
-    const decodedSamples: LoadedPianoSample[] = [];
-
     const skipped: string[] = [];
+
+    let imported = 0;
 
     for (const file of files) {
       const extension = file.name
@@ -466,57 +372,67 @@ class PianoEngine {
         const bytes = await file.arrayBuffer();
 
         const buffer = await Tone.getContext().decodeAudioData(
-          bytes.slice(0)
+          bytes
         );
 
         const detectedMidi = autoDetectNote
           ? parseNoteFromFilename(file.name)
           : null;
 
-        const asset: PianoSampleAsset = {
-          id: crypto.randomUUID(),
+        const rootMidi =
+          detectedMidi ?? defaultRootMidi;
+
+        const createdAt = new Date().toISOString();
+
+        const result = await registerPianoSample(file, {
           name: file.name,
           mimeType: file.type || "audio/wav",
-          size: file.size,
-          rootMidi: detectedMidi ?? defaultRootMidi,
+          rootMidi,
           velocityMin: range.min,
           velocityMax: range.max,
-          createdAt: new Date().toISOString()
-        };
-
-        storedSamples.push({
-          ...asset,
-          blob: file
+          createdAt
         });
 
-        decodedSamples.push({
-          asset,
-          buffer
-        });
+        const mapping = result.mapping;
+
+        if (!this.buffersByAssetId.has(mapping.assetId)) {
+          this.buffersByAssetId.set(
+            mapping.assetId,
+            buffer
+          );
+        }
+
+        if (!this.loadedSamples.has(mapping.id)) {
+          this.loadedSamples.set(mapping.id, {
+            asset: toPublicAsset(mapping),
+            assetId: mapping.assetId,
+            buffer: this.buffersByAssetId.get(
+              mapping.assetId
+            )!
+          });
+        }
+
+        if (result.created) {
+          imported++;
+        } else {
+          skipped.push(
+            `${file.name} (already installed with this note and velocity layer)`
+          );
+        }
       } catch (error) {
         console.warn(
-          `Could not decode piano sample ${file.name}:`,
+          `Could not import piano sample "${file.name}":`,
           error
         );
 
         skipped.push(
-          `${file.name} (could not decode)`
+          `${file.name} (could not decode or save)`
         );
       }
     }
 
-    if (storedSamples.length > 0) {
-      await this.writeSamples(storedSamples);
-
-      for (const sample of decodedSamples) {
-        this.loadedSamples.set(sample.asset.id, sample);
-      }
-
-      this.samplesLoaded = true;
-    }
-
     return {
-      imported: storedSamples.length,
+      imported,
       skipped
     };
   }
@@ -529,7 +445,9 @@ class PianoEngine {
     midi: number,
     velocity: number
   ): LoadedPianoSample | null {
-    const all = Array.from(this.loadedSamples.values());
+    const all = Array.from(
+      this.loadedSamples.values()
+    );
 
     if (all.length === 0) {
       return null;
@@ -569,7 +487,8 @@ class PianoEngine {
 
     const closestNoteDistance = Math.min(
       ...candidates.map(
-        ({ asset }) => Math.abs(asset.rootMidi - midi)
+        ({ asset }) =>
+          Math.abs(asset.rootMidi - midi)
       )
     );
 
@@ -624,7 +543,6 @@ class PianoEngine {
       await this.ensureReady();
 
       // The key may have been released while samples loaded.
-
       if (!this.pendingTokens.has(token)) {
         return;
       }
@@ -823,41 +741,32 @@ class PianoEngine {
   }
 
   // --------------------------------------------------
-  // REMOVE SAMPLE
+  // REMOVE SAMPLE MAPPING
   // --------------------------------------------------
 
   async removeSample(id: string): Promise<void> {
-    const database = await this.openDatabase();
+    const sample = this.loadedSamples.get(id);
 
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(
-        STORE_NAME,
-        "readwrite"
-      );
-
-      transaction.objectStore(STORE_NAME).delete(id);
-
-      transaction.oncomplete = () => resolve();
-
-      transaction.onerror = () => {
-        reject(
-          transaction.error ||
-            new Error("Could not delete piano sample.")
-        );
-      };
-
-      transaction.onabort = () => {
-        reject(
-          transaction.error ||
-            new Error(
-              "Piano sample deletion was interrupted."
-            )
-        );
-      };
-    });
+    await removePianoSampleMapping(id);
 
     this.loadedSamples.delete(id);
     this.roundRobinCounters.clear();
+
+    if (sample) {
+      const remainingMappings =
+        await listPianoSampleMappings();
+
+      const stillUsed = remainingMappings.some(
+        (mapping) =>
+          mapping.assetId === sample.assetId
+      );
+
+      if (!stillUsed) {
+        this.buffersByAssetId.delete(
+          sample.assetId
+        );
+      }
+    }
   }
 
   // --------------------------------------------------

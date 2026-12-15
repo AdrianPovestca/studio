@@ -1,4 +1,6 @@
 import ProjectWorkspace from "./components/ProjectWorkspace";
+import PackManager from "./components/PackManager";
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
 
@@ -162,7 +164,6 @@ function openDatabase(): Promise<IDBDatabase> {
     };
 
     request.onsuccess = () => resolve(request.result);
-
     request.onerror = () => reject(request.error);
   });
 }
@@ -1400,79 +1401,11 @@ export default function App() {
             </>
           )}
 
+          {/* PACK MANAGER */}
           {page === "packs" && (
-            <>
-              <div className="page-heading-row">
-                <div>
-                  <div className="eyebrow">
-                    CONTENT MANAGEMENT
-                  </div>
-
-                  <h1>Pack Manager</h1>
-
-                  <p>
-                    Manage the instrument and sample libraries planned for Studio.
-                  </p>
-                </div>
-              </div>
-
-              <div className="pack-notice">
-                <Package size={19} />
-
-                <div>
-                  <strong>
-                    Library installation is not connected yet.
-                  </strong>
-
-                  <span>
-                    These are planned content categories, not downloaded or installed packs.
-                  </span>
-                </div>
-              </div>
-
-              <div className="pack-grid">
-                {[
-                  [
-                    "Core Drums",
-                    "Kick, snare, hats, percussion"
-                  ],
-                  [
-                    "Electronic Drums",
-                    "808s, electronic kits and one-shots"
-                  ],
-                  [
-                    "Keys & Pianos",
-                    "Grand piano, upright and electric keys"
-                  ],
-                  [
-                    "Synth Collection",
-                    "Bass, leads, pads and plucks"
-                  ],
-                  [
-                    "Guitars & Strings",
-                    "Acoustic, electric and orchestral"
-                  ],
-                  [
-                    "FX & Atmosphere",
-                    "Transitions, textures and ambience"
-                  ]
-                ].map(([name, description]) => (
-                  <div className="pack-card" key={name}>
-                    <div className="pack-card-icon">
-                      <Package size={21} />
-                    </div>
-
-                    <strong>{name}</strong>
-
-                    <span>{description}</span>
-
-                    <div className="pack-status">
-                      NOT INSTALLED
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </>
+            <PackManager
+              onAssetsChanged={refreshAssets}
+            />
           )}
 
           {page === "user-library" && (
