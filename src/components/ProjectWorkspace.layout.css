@@ -1,0 +1,232 @@
+/* =========================================================
+   STUDIO — VERTICAL WORKSPACE LAYOUT
+   Full-height document with natural vertical scrolling.
+========================================================= */
+
+/* Allow the complete DAW workspace to extend below viewport. */
+
+.project-workspace {
+  position: relative !important;
+  inset: auto !important;
+
+  width: 100%;
+  min-width: 320px;
+  min-height: 100vh;
+
+  height: auto !important;
+  max-height: none !important;
+
+  display: flex;
+  flex-direction: column;
+
+  overflow: visible !important;
+}
+
+/* Main Arrangement area grows with its tracks. */
+
+.pw-main-layout {
+  min-width: 0;
+  min-height: 0;
+
+  height: auto !important;
+  max-height: none !important;
+
+  flex: 0 0 auto !important;
+
+  display: grid;
+  align-items: stretch;
+
+  overflow: visible !important;
+
+  padding: 8px;
+}
+
+/* Keep the library drawer aligned with the Arrangement. */
+
+.pw-main-layout.library-open {
+  grid-template-columns: minmax(0, 1fr) 340px 48px;
+}
+
+.pw-arrangement-panel {
+  min-width: 0;
+  min-height: 0;
+
+  height: auto !important;
+  max-height: none !important;
+
+  overflow: visible !important;
+}
+
+/* The timeline now contributes its full natural height.
+   Horizontal scrolling remains available for the bars. */
+
+.pw-timeline-scroll {
+  position: relative;
+
+  min-width: 0;
+  min-height: 0;
+
+  height: auto !important;
+  max-height: none !important;
+
+  flex: 0 0 auto !important;
+
+  overflow-x: auto !important;
+  overflow-y: visible !important;
+
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+
+  scrollbar-gutter: auto;
+}
+
+.pw-timeline-board {
+  min-height: 0;
+  height: auto;
+}
+
+/* Preserve generous track heights. */
+
+.pw-track-row,
+.pw-track-lane {
+  min-height: 148px;
+  height: 148px;
+}
+
+/* The editor follows the complete Arrangement. */
+
+.pw-editor-dock {
+  position: relative;
+
+  width: calc(100% - 16px);
+
+  min-width: 0;
+  min-height: 220px;
+
+  flex: 0 0 auto !important;
+
+  max-height: none !important;
+
+  margin: 0 8px 18px;
+
+  overflow: hidden;
+}
+
+/* Make the Piano Roll use the height assigned by the dock. */
+
+.pw-editor-dock:not(.collapsed) .ed-dock-content {
+  min-height: 0;
+  flex: 1;
+}
+
+.ed-piano-roll {
+  min-height: 0;
+  height: 100%;
+}
+
+.ed-piano-grid-scroll {
+  min-height: 100px;
+  flex: 1;
+}
+
+/* Keep Beat Lab and Mixer usable inside the editor. */
+
+.ed-beat-panel,
+.ed-mixer {
+  min-height: 0;
+}
+
+/* Keep the browser aligned with the taller Arrangement. */
+
+.pw-sound-browser {
+  min-height: 100%;
+  height: auto;
+}
+
+/* The main document owns vertical scrolling. */
+
+html,
+body {
+  min-height: 100%;
+  height: auto;
+}
+
+body {
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+#root {
+  min-height: 100%;
+  height: auto;
+}
+
+/* =========================================================
+   LARGE DESKTOP
+========================================================= */
+
+@media (min-width: 1400px) {
+  .pw-main-layout {
+    padding: 10px;
+  }
+
+  .pw-track-row,
+  .pw-track-lane {
+    min-height: 154px;
+    height: 154px;
+  }
+
+  .pw-editor-dock {
+    width: calc(100% - 20px);
+    margin-right: 10px;
+    margin-left: 10px;
+  }
+}
+
+/* =========================================================
+   TABLET
+========================================================= */
+
+@media (max-width: 850px) {
+  .pw-main-layout.library-open {
+    grid-template-columns: minmax(0, 1fr) 250px 42px;
+  }
+
+  .pw-track-row,
+  .pw-track-lane {
+    min-height: 138px;
+    height: 138px;
+  }
+
+  .pw-editor-dock {
+    width: calc(100% - 12px);
+    margin-right: 6px;
+    margin-left: 6px;
+  }
+}
+
+/* =========================================================
+   MOBILE
+========================================================= */
+
+@media (max-width: 600px) {
+  .pw-main-layout {
+    padding: 5px;
+  }
+
+  .pw-main-layout.library-open {
+    grid-template-columns: minmax(0, 1fr) 42px;
+  }
+
+  .pw-track-row,
+  .pw-track-lane {
+    min-height: 124px;
+    height: 124px;
+  }
+
+  .pw-editor-dock {
+    width: calc(100% - 10px);
+    margin-right: 5px;
+    margin-left: 5px;
+  }
+}

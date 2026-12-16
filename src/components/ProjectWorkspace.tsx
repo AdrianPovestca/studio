@@ -53,8 +53,10 @@ import {
 } from "../audio/ProjectSession";
 
 import AudioLab from "./AudioLab";
+import EditorDock from "./EditorDock";
 import "./ProjectWorkspace.css";
 import "./ProjectWorkspace.mixer.css";
+import "./ProjectWorkspace.layout.css";
 
 type Project = {
   id: string;
@@ -1910,6 +1912,7 @@ export default function ProjectWorkspace({
       {/* ARRANGEMENT EDITOR */}
 
       {view === "arrange" && (
+        <>
         <div
           className={`pw-main-layout ${
             libraryOpen
@@ -2527,6 +2530,18 @@ export default function ProjectWorkspace({
             </button>
           </aside>
         </div>
+
+        <EditorDock
+          projectId={project.id}
+          bpm={bpm}
+          onBpmChange={publishBpmChange}
+          tracks={arrangement.tracks}
+          selectedTrackId={arrangement.selectedTrackId}
+          onTrackChange={updateTrack}
+          masterVolume={masterVolume}
+          onMasterVolumeChange={changeMasterVolume}
+        />
+        </>
       )}
 
       {/* BEAT LAB */}
