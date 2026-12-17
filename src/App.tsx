@@ -1,8 +1,30 @@
 import ProjectWorkspace from "./components/ProjectWorkspace";
 import PackManager from "./components/PackManager";
+import StorageSettings from "./components/StorageSettings";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent } from "react";
+import {
+  deleteStudioAudioAssetSafely,
+  removeProjectLocalData
+} from "./audio/StudioDataIntegrity";
+
+import {
+  getStudioAudioBlob,
+  listStudioAudioAssets,
+  registerStudioAudioAsset,
+  updateStudioAudioAsset
+} from "./audio/StudioLibrary";
+
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from "react";
+
+import type {
+  ChangeEvent,
+  FormEvent
+} from "react";
 
 import {
   AudioWaveform,
@@ -28,6 +50,10 @@ import {
   Menu
 } from "lucide-react";
 
+/* =========================================================
+   TYPES
+========================================================= */
+
 type Page =
   | "dashboard"
   | "projects"
@@ -35,6 +61,7 @@ type Page =
   | "collections"
   | "packs"
   | "user-library"
+  | "settings"
   | "workspace";
 
 type Project = {
@@ -56,13 +83,15 @@ type SoundAsset = {
   createdAt: string;
 };
 
-type StoredAsset = SoundAsset & {
-  blob: Blob;
-};
+/* =========================================================
+   STORAGE
+========================================================= */
 
-const DB_NAME = "studio-local-library";
-const STORE_NAME = "audio-assets";
 const PROJECT_STORAGE = "studio-projects";
+
+/* =========================================================
+   CATEGORIES
+========================================================= */
 
 const categories = [
   "All",
@@ -76,6 +105,10 @@ const categories = [
   "FX",
   "Unsorted"
 ];
+
+/* =========================================================
+   NAVIGATION
+========================================================= */
 
 const navItems = [
   {
@@ -110,6 +143,10 @@ const navItems = [
   }
 ];
 
+/* =========================================================
+   PROJECT TEMPLATES
+========================================================= */
+
 const templates = [
   {
     name: "Hip-Hop",
@@ -137,168 +174,101 @@ const templates = [
   }
 ];
 
+/* =========================================================
+   PROJECT HELPERS
+========================================================= */
+
 function createId(): string {
   return crypto.randomUUID();
 }
 
 function readProjects(): Project[] {
   try {
-    return JSON.parse(
-      localStorage.getItem(PROJECT_STORAGE) || "[]"
-    ) as Project[];
+    const raw = localStorage.getItem(PROJECT_STORAGE);
+
+    if (!raw) {
+      return [];
+    }
+
+    const parsed = JSON.parse(raw) as unknown;
+
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+
+    return parsed as Project[];
   } catch {
     return [];
   }
 }
 
-function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
+/* =========================================================
+   CENTRAL AUDIO LIBRARY API
+========================================================= */
 
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(STORE_NAME)) {
-        request.result.createObjectStore(STORE_NAME, {
-          keyPath: "id"
-        });
-      }
-    };
-
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-async function saveAudio(file: File): Promise<void> {
-  const db = await openDatabase();
-
-  const asset: StoredAsset = {
-    id: createId(),
+async function saveAudio(
+  file: File
+): Promise<{ created: boolean }> {
+  const result = await registerStudioAudioAsset(file, {
     name: file.name,
-    type: file.type || "audio/unknown",
-    size: file.size,
+    mimeType: file.type || "audio/unknown",
     category: "Unsorted",
-    favorite: false,
-    createdAt: new Date().toISOString(),
-    blob: file
-  };
-
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, "readwrite");
-
-    transaction.objectStore(STORE_NAME).put(asset);
-
-    transaction.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-
-    transaction.onerror = () => {
-      db.close();
-      reject(transaction.error);
-    };
+    createdAt: new Date().toISOString()
   });
+
+  return {
+    created: result.created
+  };
 }
 
 async function loadAudioAssets(): Promise<SoundAsset[]> {
-  const db = await openDatabase();
-
-  return new Promise((resolve, reject) => {
-    const request = db
-      .transaction(STORE_NAME, "readonly")
-      .objectStore(STORE_NAME)
-      .getAll();
-
-    request.onsuccess = () => {
-      const items = (request.result as StoredAsset[]).map(
-        ({ blob: _blob, ...metadata }) => metadata
-      );
-
-      db.close();
-      resolve(items);
-    };
-
-    request.onerror = () => {
-      db.close();
-      reject(request.error);
-    };
-  });
+  return listStudioAudioAssets();
 }
 
-async function getAudioBlob(id: string): Promise<Blob | null> {
-  const db = await openDatabase();
-
-  return new Promise((resolve, reject) => {
-    const request = db
-      .transaction(STORE_NAME, "readonly")
-      .objectStore(STORE_NAME)
-      .get(id);
-
-    request.onsuccess = () => {
-      db.close();
-
-      resolve(
-        (request.result as StoredAsset | undefined)?.blob || null
-      );
-    };
-
-    request.onerror = () => {
-      db.close();
-      reject(request.error);
-    };
-  });
+async function getAudioBlob(
+  id: string
+): Promise<Blob | null> {
+  return getStudioAudioBlob(id);
 }
 
 async function updateAudioAsset(
   id: string,
-  patch: Partial<SoundAsset>
+  patch: Partial<
+    Pick<SoundAsset, "name" | "category" | "favorite">
+  >
 ): Promise<void> {
-  const db = await openDatabase();
-
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, "readwrite");
-    const store = transaction.objectStore(STORE_NAME);
-    const request = store.get(id);
-
-    request.onsuccess = () => {
-      if (request.result) {
-        store.put({
-          ...request.result,
-          ...patch
-        });
-      }
-    };
-
-    transaction.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-
-    transaction.onerror = () => {
-      db.close();
-      reject(transaction.error);
-    };
-  });
+  await updateStudioAudioAsset(id, patch);
 }
 
-async function deleteAudioAsset(id: string): Promise<void> {
-  const db = await openDatabase();
+/* =========================================================
+   SAFE AUDIO ASSET DELETION
+========================================================= */
 
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, "readwrite");
+async function deleteAudioAsset(
+  id: string
+): Promise<void> {
+  const result = await deleteStudioAudioAssetSafely(id);
 
-    transaction.objectStore(STORE_NAME).delete(id);
+  if (!result.assetExists) {
+    throw new Error(
+      "This audio file no longer exists in the local library."
+    );
+  }
 
-    transaction.oncomplete = () => {
-      db.close();
-      resolve();
-    };
+  if (!result.deleted) {
+    const details = result.references
+      .map((reference) => `• ${reference}`)
+      .join("\n");
 
-    transaction.onerror = () => {
-      db.close();
-      reject(transaction.error);
-    };
-  });
+    throw new Error(
+      `This audio file is still being used and cannot be deleted.\n\n${details}`
+    );
+  }
 }
+
+/* =========================================================
+   FORMATTERS
+========================================================= */
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) {
@@ -319,22 +289,29 @@ function formatDate(value: string): string {
   }).format(new Date(value));
 }
 
+/* =========================================================
+   APP
+========================================================= */
+
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
 
-  const [projects, setProjects] = useState<Project[]>(readProjects);
+  const [projects, setProjects] = useState<Project[]>(
+    readProjects
+  );
 
   const [assets, setAssets] = useState<SoundAsset[]>([]);
 
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(
-    null
-  );
+  const [activeProjectId, setActiveProjectId] =
+    useState<string | null>(null);
 
   const [search, setSearch] = useState("");
 
-  const [activeCategory, setActiveCategory] = useState("All");
+  const [activeCategory, setActiveCategory] =
+    useState("All");
 
-  const [showNewProject, setShowNewProject] = useState(false);
+  const [showNewProject, setShowNewProject] =
+    useState(false);
 
   const [projectName, setProjectName] = useState("");
 
@@ -342,7 +319,8 @@ export default function App() {
 
   const [notice, setNotice] = useState("");
 
-  const [playingId, setPlayingId] = useState<string | null>(null);
+  const [playingId, setPlayingId] =
+    useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
 
@@ -356,23 +334,67 @@ export default function App() {
     (project) => project.id === activeProjectId
   );
 
-  useEffect(() => {
-    localStorage.setItem(
-      PROJECT_STORAGE,
-      JSON.stringify(projects)
-    );
-  }, [projects]);
+  /* =======================================================
+     PROJECT PERSISTENCE
+  ======================================================= */
 
   useEffect(() => {
+    try {
+      localStorage.setItem(
+        PROJECT_STORAGE,
+        JSON.stringify(projects)
+      );
+    } catch (error) {
+      console.error(
+        "Could not save the project list:",
+        error
+      );
+
+      setNotice(
+        "Could not save the project list. Check browser storage."
+      );
+    }
+  }, [projects]);
+
+  /* =======================================================
+     AUDIO LIBRARY INITIAL LOAD
+  ======================================================= */
+
+  useEffect(() => {
+    let active = true;
+
     loadAudioAssets()
-      .then(setAssets)
-      .catch(() => {
-        setNotice("Could not access local audio storage.");
+      .then((loadedAssets) => {
+        if (active) {
+          setAssets(loadedAssets);
+        }
+      })
+      .catch((error: unknown) => {
+        console.error(
+          "Could not load the Studio audio library:",
+          error
+        );
+
+        if (active) {
+          setNotice(
+            "Could not access local audio storage."
+          );
+        }
       })
       .finally(() => {
-        setLoading(false);
+        if (active) {
+          setLoading(false);
+        }
       });
+
+    return () => {
+      active = false;
+    };
   }, []);
+
+  /* =======================================================
+     AUDIO PREVIEW CLEANUP
+  ======================================================= */
 
   useEffect(() => {
     return () => {
@@ -384,6 +406,10 @@ export default function App() {
     };
   }, []);
 
+  /* =======================================================
+     DERIVED DATA
+  ======================================================= */
+
   const filteredAssets = useMemo(() => {
     return assets.filter((asset) => {
       const matchesCategory =
@@ -392,8 +418,12 @@ export default function App() {
 
       const matchesSearch =
         !search ||
-        asset.name.toLowerCase().includes(search.toLowerCase()) ||
-        asset.category.toLowerCase().includes(search.toLowerCase());
+        asset.name
+          .toLowerCase()
+          .includes(search.toLowerCase()) ||
+        asset.category
+          .toLowerCase()
+          .includes(search.toLowerCase());
 
       return matchesCategory && matchesSearch;
     });
@@ -404,14 +434,25 @@ export default function App() {
   );
 
   const recentProjects = [...projects]
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    )
     .slice(0, 4);
+
+  /* =======================================================
+     NAVIGATION
+  ======================================================= */
 
   function navigate(nextPage: Page): void {
     setPage(nextPage);
     setSearch("");
     setActiveCategory("All");
+    setNotice("");
   }
+
+  /* =======================================================
+     PROJECT CREATION
+  ======================================================= */
 
   function createProject(
     name: string,
@@ -478,9 +519,19 @@ export default function App() {
     );
   }
 
+  /* =======================================================
+     AUDIO LIBRARY REFRESH
+  ======================================================= */
+
   async function refreshAssets(): Promise<void> {
-    setAssets(await loadAudioAssets());
+    const latestAssets = await loadAudioAssets();
+
+    setAssets(latestAssets);
   }
+
+  /* =======================================================
+     AUDIO FILE IMPORT
+  ======================================================= */
 
   async function handleFiles(
     event: ChangeEvent<HTMLInputElement>
@@ -489,37 +540,87 @@ export default function App() {
 
     const files = Array.from(input.files || []);
 
-    let imported = 0;
+    let importedCount = 0;
+    let duplicateCount = 0;
+
+    const failedFiles: string[] = [];
 
     for (const file of files) {
       const isAudio =
         file.type.startsWith("audio/") ||
-        /\.(wav|mp3|aiff|aif|flac|ogg|m4a)$/i.test(file.name);
+        /\.(wav|mp3|aiff|aif|flac|ogg|m4a)$/i.test(
+          file.name
+        );
 
       if (!isAudio) {
         continue;
       }
 
       try {
-        await saveAudio(file);
-        imported++;
-      } catch {
-        setNotice(`Could not import ${file.name}.`);
+        const result = await saveAudio(file);
+
+        if (result.created) {
+          importedCount++;
+        } else {
+          duplicateCount++;
+        }
+      } catch (error) {
+        console.error(
+          `Could not import ${file.name}:`,
+          error
+        );
+
+        failedFiles.push(file.name);
       }
     }
 
-    await refreshAssets();
+    try {
+      await refreshAssets();
+    } catch (error) {
+      console.error(
+        "Could not refresh the audio library:",
+        error
+      );
+
+      setNotice(
+        "Audio import finished, but the library could not refresh."
+      );
+    }
 
     input.value = "";
 
-    if (imported > 0) {
-      setNotice(
-        `${imported} audio file${imported === 1 ? "" : "s"} imported.`
+    const messages: string[] = [];
+
+    if (importedCount > 0) {
+      messages.push(
+        `${importedCount} new audio file${importedCount === 1 ? "" : "s"} imported`
       );
+    }
+
+    if (duplicateCount > 0) {
+      messages.push(
+        `${duplicateCount} duplicate file${duplicateCount === 1 ? "" : "s"} already in the library`
+      );
+    }
+
+    if (failedFiles.length > 0) {
+      messages.push(
+        `${failedFiles.length} file${failedFiles.length === 1 ? "" : "s"} could not be imported`
+      );
+    }
+
+    if (messages.length > 0) {
+      setNotice(`${messages.join(". ")}.`);
     } else if (files.length > 0) {
-      setNotice("No supported audio files were selected.");
+      setNotice(
+        "No supported audio files were selected."
+      );
     }
   }
+
+  /* =======================================================
+     AUDIO PREVIEW
+  ======================================================= */
 
   function stopPreview(): void {
     if (audioRef.current) {
@@ -536,7 +637,9 @@ export default function App() {
     setPlayingId(null);
   }
 
-  async function previewAsset(asset: SoundAsset): Promise<void> {
+  async function previewAsset(
+    asset: SoundAsset
+  ): Promise<void> {
     if (playingId === asset.id) {
       stopPreview();
       return;
@@ -548,7 +651,10 @@ export default function App() {
       const blob = await getAudioBlob(asset.id);
 
       if (!blob) {
-        setNotice("Audio file was not found in local storage.");
+        setNotice(
+          "Audio file was not found in local storage."
+        );
+
         return;
       }
 
@@ -564,38 +670,87 @@ export default function App() {
 
       audio.onerror = () => {
         stopPreview();
-        setNotice("This audio file could not be played.");
+
+        setNotice(
+          "This audio file could not be played."
+        );
       };
 
       await audio.play();
 
       setPlayingId(asset.id);
-    } catch {
+    } catch (error) {
+      console.error(
+        "Could not preview audio:",
+        error
+      );
+
       stopPreview();
-      setNotice("Could not play this audio file.");
+
+      setNotice(
+        "Could not play this audio file."
+      );
     }
   }
 
-  async function toggleFavorite(asset: SoundAsset): Promise<void> {
-    await updateAudioAsset(asset.id, {
-      favorite: !asset.favorite
-    });
+  /* =======================================================
+     FAVORITES
+  ======================================================= */
 
-    await refreshAssets();
+  async function toggleFavorite(
+    asset: SoundAsset
+  ): Promise<void> {
+    try {
+      await updateAudioAsset(asset.id, {
+        favorite: !asset.favorite
+      });
+
+      await refreshAssets();
+    } catch (error) {
+      console.error(
+        "Could not update audio favorite:",
+        error
+      );
+
+      setNotice(
+        "Could not update this favorite."
+      );
+    }
   }
+
+  /* =======================================================
+     CATEGORY
+  ======================================================= */
 
   async function changeCategory(
     asset: SoundAsset,
     category: string
   ): Promise<void> {
-    await updateAudioAsset(asset.id, {
-      category
-    });
+    try {
+      await updateAudioAsset(asset.id, {
+        category
+      });
 
-    await refreshAssets();
+      await refreshAssets();
+    } catch (error) {
+      console.error(
+        "Could not update audio category:",
+        error
+      );
+
+      setNotice(
+        "Could not update this audio category."
+      );
+    }
   }
 
-  async function removeAsset(asset: SoundAsset): Promise<void> {
+  /* =======================================================
+     SAFE AUDIO DELETION
+  ======================================================= */
+
+  async function removeAsset(
+    asset: SoundAsset
+  ): Promise<void> {
     if (
       !window.confirm(
         `Delete "${asset.name}" from your local library?`
@@ -608,31 +763,79 @@ export default function App() {
       stopPreview();
     }
 
-    await deleteAudioAsset(asset.id);
+    try {
+      await deleteAudioAsset(asset.id);
 
-    await refreshAssets();
+      await refreshAssets();
+
+      setNotice(
+        `"${asset.name}" was deleted from your local library.`
+      );
+    } catch (error) {
+      console.error(
+        "Could not delete audio asset:",
+        error
+      );
+
+      setNotice(
+        error instanceof Error
+          ? error.message
+          : "Could not safely delete this audio file."
+      );
+    }
   }
 
-  function removeProject(project: Project): void {
+  /* =======================================================
+     PROJECT DELETION
+  ======================================================= */
+
+  async function removeProject(
+    project: Project
+  ): Promise<void> {
     if (
-      !window.confirm(`Delete project "${project.name}"?`)
+      !window.confirm(
+        `Delete project "${project.name}"?`
+      )
     ) {
       return;
     }
 
-    setProjects((current) =>
-      current.filter((item) => item.id !== project.id)
-    );
+    try {
+      const cleanup = removeProjectLocalData(
+        project.id
+      );
 
-    localStorage.removeItem(
-      `studio-arrangement-${project.id}`
-    );
+      setProjects((current) =>
+        current.filter(
+          (item) => item.id !== project.id
+        )
+      );
 
-    if (activeProjectId === project.id) {
-      setActiveProjectId(null);
-      setPage("projects");
+      if (activeProjectId === project.id) {
+        setActiveProjectId(null);
+        setPage("projects");
+      }
+
+      setNotice(
+        `Project "${project.name}" deleted. ${cleanup.removedKeys} saved data item(s) removed. Shared audio files were kept.`
+      );
+    } catch (error) {
+      console.error(
+        "Could not remove project data:",
+        error
+      );
+
+      setNotice(
+        error instanceof Error
+          ? error.message
+          : "Could not remove project data."
+      );
     }
   }
+
+  /* =======================================================
+     ASSET ROW
+  ======================================================= */
 
   function renderAsset(asset: SoundAsset) {
     return (
@@ -641,7 +844,7 @@ export default function App() {
           className={`asset-play ${
             playingId === asset.id ? "is-playing" : ""
           }`}
-          onClick={() => previewAsset(asset)}
+          onClick={() => void previewAsset(asset)}
           aria-label={
             playingId === asset.id
               ? "Stop preview"
@@ -665,7 +868,8 @@ export default function App() {
           </strong>
 
           <span>
-            {formatSize(asset.size)} · {formatDate(asset.createdAt)}
+            {formatSize(asset.size)} ·{" "}
+            {formatDate(asset.createdAt)}
           </span>
         </div>
 
@@ -673,14 +877,20 @@ export default function App() {
           className="asset-category-select"
           value={asset.category}
           onChange={(event) =>
-            changeCategory(asset, event.target.value)
+            void changeCategory(
+              asset,
+              event.target.value
+            )
           }
           aria-label={`Category for ${asset.name}`}
         >
           {categories
             .filter((category) => category !== "All")
             .map((category) => (
-              <option key={category} value={category}>
+              <option
+                key={category}
+                value={category}
+              >
                 {category}
               </option>
             ))}
@@ -690,7 +900,7 @@ export default function App() {
           className={`icon-button ${
             asset.favorite ? "favorite-active" : ""
           }`}
-          onClick={() => toggleFavorite(asset)}
+          onClick={() => void toggleFavorite(asset)}
           aria-label="Toggle favorite"
         >
           <Heart
@@ -705,7 +915,7 @@ export default function App() {
 
         <button
           className="icon-button danger-hover"
-          onClick={() => removeAsset(asset)}
+          onClick={() => void removeAsset(asset)}
           aria-label="Delete audio file"
         >
           <Trash2 size={16} />
@@ -713,6 +923,10 @@ export default function App() {
       </div>
     );
   }
+
+  /* =======================================================
+     PROJECT CARD
+  ======================================================= */
 
   function renderProject(project: Project) {
     return (
@@ -736,14 +950,15 @@ export default function App() {
             </span>
 
             <span>
-              {project.bpm} BPM · Updated {formatDate(project.updatedAt)}
+              {project.bpm} BPM · Updated{" "}
+              {formatDate(project.updatedAt)}
             </span>
           </div>
         </button>
 
         <button
           className="icon-button project-delete"
-          onClick={() => removeProject(project)}
+          onClick={() => void removeProject(project)}
           aria-label={`Delete ${project.name}`}
         >
           <Trash2 size={16} />
@@ -752,11 +967,9 @@ export default function App() {
     );
   }
 
-  /*
-   * IMPORTANT:
-   * The project workspace is rendered outside the dashboard shell.
-   * This gives the DAW the entire browser viewport.
-   */
+  /* =======================================================
+     FULL-SCREEN PROJECT WORKSPACE
+  ======================================================= */
 
   if (page === "workspace") {
     if (activeProject) {
@@ -792,7 +1005,9 @@ export default function App() {
 
           <h2>No project selected</h2>
 
-          <p>Open an existing project or create a new one.</p>
+          <p>
+            Open an existing project or create a new one.
+          </p>
 
           <button
             className="button-primary"
@@ -813,6 +1028,10 @@ export default function App() {
     );
   }
 
+  /* =======================================================
+     PAGE TITLES
+  ======================================================= */
+
   const pageTitle: Record<Page, string> = {
     dashboard: "Overview",
     projects: "Projects",
@@ -820,8 +1039,13 @@ export default function App() {
     collections: "Collections",
     packs: "Pack Manager",
     "user-library": "My Sounds",
+    settings: "Settings",
     workspace: "Workspace"
   };
+
+  /* =======================================================
+     MAIN APP LAYOUT
+  ======================================================= */
 
   return (
     <div className="app-shell">
@@ -860,15 +1084,19 @@ export default function App() {
                 }`}
                 onClick={() => navigate(item.id)}
               >
-                <Icon size={18} strokeWidth={1.8} />
+                <Icon
+                  size={18}
+                  strokeWidth={1.8}
+                />
 
                 <span>{item.label}</span>
 
-                {item.id === "library" && assets.length > 0 && (
-                  <span className="nav-count">
-                    {assets.length}
-                  </span>
-                )}
+                {item.id === "library" &&
+                  assets.length > 0 && (
+                    <span className="nav-count">
+                      {assets.length}
+                    </span>
+                  )}
               </button>
             );
           })}
@@ -887,10 +1115,10 @@ export default function App() {
           </div>
 
           <button
-            className="nav-item"
-            onClick={() =>
-              setNotice("Settings will be added in a later phase.")
-            }
+            className={`nav-item ${
+              page === "settings" ? "active" : ""
+            }`}
+            onClick={() => navigate("settings")}
           >
             <Settings size={18} />
             <span>Settings</span>
@@ -928,13 +1156,12 @@ export default function App() {
             </div>
 
             <button
-              className="icon-button"
-              onClick={() =>
-                setNotice(
-                  "Settings will be available in a later phase."
-                )
-              }
+              className={`icon-button ${
+                page === "settings" ? "active" : ""
+              }`}
+              onClick={() => navigate("settings")}
               aria-label="Settings"
+              title="Settings"
             >
               <Settings size={18} />
             </button>
@@ -956,6 +1183,10 @@ export default function App() {
             </div>
           )}
 
+          {/* =================================================
+             DASHBOARD
+          ================================================= */}
+
           {page === "dashboard" && (
             <>
               <section className="welcome-section">
@@ -971,7 +1202,8 @@ export default function App() {
                   </h1>
 
                   <p>
-                    Your music workspace. Projects, sounds and ideas in one place.
+                    Your music workspace. Projects, sounds and
+                    ideas in one place.
                   </p>
                 </div>
 
@@ -994,7 +1226,9 @@ export default function App() {
 
                   <div>
                     <strong>New project</strong>
-                    <span>Start creating from scratch</span>
+                    <span>
+                      Start creating from scratch
+                    </span>
                   </div>
 
                   <ArrowUpRight size={18} />
@@ -1010,7 +1244,9 @@ export default function App() {
 
                   <div>
                     <strong>Open project</strong>
-                    <span>Continue where you left off</span>
+                    <span>
+                      Continue where you left off
+                    </span>
                   </div>
 
                   <ArrowUpRight size={18} />
@@ -1026,7 +1262,9 @@ export default function App() {
 
                   <div>
                     <strong>Browse sounds</strong>
-                    <span>Explore your local library</span>
+                    <span>
+                      Explore your local library
+                    </span>
                   </div>
 
                   <ArrowUpRight size={18} />
@@ -1060,7 +1298,9 @@ export default function App() {
 
                   <strong>No projects yet</strong>
 
-                  <span>Your next track starts here.</span>
+                  <span>
+                    Your next track starts here.
+                  </span>
 
                   <button
                     className="button-secondary"
@@ -1075,7 +1315,9 @@ export default function App() {
               <div className="section-heading library-heading">
                 <div>
                   <h2>Your library</h2>
-                  <p>Sound files stored on this device</p>
+                  <p>
+                    Sound files stored on this device
+                  </p>
                 </div>
 
                 <button
@@ -1098,7 +1340,9 @@ export default function App() {
 
                   <div>
                     <strong>Audio files</strong>
-                    <span>{assets.length} imported</span>
+                    <span>
+                      {assets.length} imported
+                    </span>
                   </div>
 
                   <ChevronRight size={17} />
@@ -1114,7 +1358,9 @@ export default function App() {
 
                   <div>
                     <strong>Favorites</strong>
-                    <span>{favoriteAssets.length} saved</span>
+                    <span>
+                      {favoriteAssets.length} saved
+                    </span>
                   </div>
 
                   <ChevronRight size={17} />
@@ -1138,6 +1384,10 @@ export default function App() {
               </div>
             </>
           )}
+
+          {/* =================================================
+             PROJECTS
+          ================================================= */}
 
           {page === "projects" && (
             <>
@@ -1202,7 +1452,9 @@ export default function App() {
               <div className="section-heading templates-heading">
                 <div>
                   <h2>Start with a template</h2>
-                  <p>Choose a starting tempo and style</p>
+                  <p>
+                    Choose a starting tempo and style
+                  </p>
                 </div>
               </div>
 
@@ -1211,7 +1463,9 @@ export default function App() {
                   <button
                     className="template-card"
                     key={template.name}
-                    onClick={() => createFromTemplate(template)}
+                    onClick={() =>
+                      createFromTemplate(template)
+                    }
                   >
                     <span>{template.genre}</span>
 
@@ -1228,6 +1482,10 @@ export default function App() {
             </>
           )}
 
+          {/* =================================================
+             SOUND LIBRARY
+          ================================================= */}
+
           {page === "library" && (
             <>
               <div className="page-heading-row">
@@ -1239,13 +1497,16 @@ export default function App() {
                   <h1>Sound Library</h1>
 
                   <p>
-                    Browse, organize and preview your imported audio.
+                    Browse, organize and preview your imported
+                    audio.
                   </p>
                 </div>
 
                 <button
                   className="button-primary"
-                  onClick={() => fileInput.current?.click()}
+                  onClick={() =>
+                    fileInput.current?.click()
+                  }
                 >
                   <Upload size={17} />
                   Import audio
@@ -1271,7 +1532,9 @@ export default function App() {
                           ? "selected"
                           : ""
                       }
-                      onClick={() => setActiveCategory(category)}
+                      onClick={() =>
+                        setActiveCategory(category)
+                      }
                     >
                       {category}
                     </button>
@@ -1288,7 +1551,9 @@ export default function App() {
 
               {loading ? (
                 <div className="empty-state">
-                  <span>Loading local library...</span>
+                  <span>
+                    Loading local library...
+                  </span>
                 </div>
               ) : filteredAssets.length > 0 ? (
                 <div className="asset-list">
@@ -1301,18 +1566,22 @@ export default function App() {
                   </div>
 
                   <strong>
-                    {search || activeCategory !== "All"
+                    {search ||
+                    activeCategory !== "All"
                       ? "No matching audio"
                       : "Your library is empty"}
                   </strong>
 
                   <span>
-                    Import WAV, MP3, AIFF, FLAC or other supported audio files.
+                    Import WAV, MP3, AIFF, FLAC or other
+                    supported audio files.
                   </span>
 
                   <button
                     className="button-secondary"
-                    onClick={() => fileInput.current?.click()}
+                    onClick={() =>
+                      fileInput.current?.click()
+                    }
                   >
                     <Upload size={16} />
                     Import audio files
@@ -1323,11 +1592,15 @@ export default function App() {
               <div className="library-footnote">
                 <HardDrive size={15} />
 
-                Audio files are stored locally in this browser.
-                They are not uploaded to a server.
+                Audio files are stored locally in this
+                browser. They are not uploaded to a server.
               </div>
             </>
           )}
+
+          {/* =================================================
+             COLLECTIONS
+          ================================================= */}
 
           {page === "collections" && (
             <>
@@ -1387,7 +1660,8 @@ export default function App() {
                   <strong>No favorites yet</strong>
 
                   <span>
-                    Use the heart icon beside an imported sound to save it here.
+                    Use the heart icon beside an imported
+                    sound to save it here.
                   </span>
 
                   <button
@@ -1401,12 +1675,19 @@ export default function App() {
             </>
           )}
 
-          {/* PACK MANAGER */}
+          {/* =================================================
+             PACK MANAGER
+          ================================================= */}
+
           {page === "packs" && (
             <PackManager
               onAssetsChanged={refreshAssets}
             />
           )}
+
+          {/* =================================================
+             MY SOUNDS
+          ================================================= */}
 
           {page === "user-library" && (
             <>
@@ -1425,16 +1706,10 @@ export default function App() {
 
                 <button
                   className="button-primary"
-                  onClick={() => {
-                    navigate("library");
-
-                    window.setTimeout(() => {
-                      fileInput.current?.click();
-                    }, 0);
-                  }}
+                  onClick={() => navigate("library")}
                 >
                   <Upload size={17} />
-                  Import sounds
+                  Open Sound Library
                 </button>
               </div>
 
@@ -1451,7 +1726,8 @@ export default function App() {
                   <strong>No personal sounds yet</strong>
 
                   <span>
-                    Import your own samples and audio recordings.
+                    Import your own samples and audio
+                    recordings.
                   </span>
 
                   <button
@@ -1464,8 +1740,22 @@ export default function App() {
               )}
             </>
           )}
+
+          {/* =================================================
+             SETTINGS
+          ================================================= */}
+
+          {page === "settings" && (
+            <StorageSettings
+              onBack={() => navigate("dashboard")}
+            />
+          )}
         </div>
       </main>
+
+      {/* =====================================================
+         NEW PROJECT MODAL
+      ===================================================== */}
 
       {showNewProject && (
         <div
@@ -1492,7 +1782,9 @@ export default function App() {
               <button
                 type="button"
                 className="icon-button"
-                onClick={() => setShowNewProject(false)}
+                onClick={() =>
+                  setShowNewProject(false)
+                }
               >
                 <X size={19} />
               </button>
@@ -1529,15 +1821,17 @@ export default function App() {
             </label>
 
             <div className="modal-note">
-              New projects start with a default key of C minor.
-              Tempo and key can be changed later.
+              New projects start with a default key of C
+              minor. Tempo and key can be changed later.
             </div>
 
             <div className="modal-actions">
               <button
                 type="button"
                 className="button-secondary"
-                onClick={() => setShowNewProject(false)}
+                onClick={() =>
+                  setShowNewProject(false)
+                }
               >
                 Cancel
               </button>
@@ -1554,6 +1848,10 @@ export default function App() {
         </div>
       )}
 
+      {/* =====================================================
+         MOBILE NAVIGATION
+      ===================================================== */}
+
       <div className="mobile-bottom-bar">
         {navItems.slice(0, 4).map((item) => {
           const Icon = item.icon;
@@ -1561,7 +1859,9 @@ export default function App() {
           return (
             <button
               key={item.id}
-              className={page === item.id ? "active" : ""}
+              className={
+                page === item.id ? "active" : ""
+              }
               onClick={() => navigate(item.id)}
             >
               <Icon size={19} />

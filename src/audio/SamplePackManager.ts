@@ -1,6 +1,9 @@
 import { unzip } from "fflate";
 
-import { initializeStudioLibrary } from "./StudioLibrary";
+import {
+  initializeStudioLibrary,
+  registerStudioAudioAssets
+} from "./StudioLibrary";
 
 export type SampleCategory =
   | "Drums"
@@ -42,18 +45,6 @@ export interface SamplePackImportResult {
   skippedCount: number;
 }
 
-type StoredLibraryAsset = {
-  id: string;
-  name: string;
-  type: string;
-  size: number;
-  category: string;
-  favorite: boolean;
-  createdAt: string;
-  blob: Blob;
-  contentHash?: string;
-};
-
 type ArchiveLimits = {
   acceptedFiles: number;
   extractedBytes: number;
@@ -65,9 +56,13 @@ type ExtractedArchive = {
   limits: ArchiveLimits;
 };
 
-const LIBRARY_DATABASE = "studio-local-library";
-const LIBRARY_DATABASE_VERSION = 1;
-const LIBRARY_STORE = "audio-assets";
+type PreparedAudioFile = {
+  sourcePath: string;
+  name: string;
+  mimeType: string;
+  category: SampleCategory;
+  blob: Blob;
+};
 
 const PACK_DATABASE = "studio-sample-packs";
 const PACK_DATABASE_VERSION = 1;
@@ -90,49 +85,9 @@ const SUPPORTED_AUDIO_EXTENSIONS = new Set([
   "flac"
 ]);
 
-function openLibraryDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(
-      LIBRARY_DATABASE,
-      LIBRARY_DATABASE_VERSION
-    );
-
-    request.onupgradeneeded = () => {
-      const database = request.result;
-
-      if (!database.objectStoreNames.contains(LIBRARY_STORE)) {
-        database.createObjectStore(LIBRARY_STORE, {
-          keyPath: "id"
-        });
-      }
-    };
-
-    request.onsuccess = () => {
-      const database = request.result;
-
-      database.onversionchange = () => {
-        database.close();
-      };
-
-      resolve(database);
-    };
-
-    request.onerror = () => {
-      reject(
-        request.error ||
-          new Error("Could not open the Studio Sound Library.")
-      );
-    };
-
-    request.onblocked = () => {
-      reject(
-        new Error(
-          "The Studio Sound Library is blocked by another browser tab."
-        )
-      );
-    };
-  });
-}
+/* =========================================================
+   PACK DATABASE
+========================================================= */
 
 function openPackDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -178,81 +133,6 @@ function openPackDatabase(): Promise<IDBDatabase> {
   });
 }
 
-function readAllAssets(
-  database: IDBDatabase
-): Promise<StoredLibraryAsset[]> {
-  return new Promise((resolve, reject) => {
-    const transaction = database.transaction(
-      LIBRARY_STORE,
-      "readonly"
-    );
-
-    const request = transaction
-      .objectStore(LIBRARY_STORE)
-      .getAll();
-
-    let records: StoredLibraryAsset[] = [];
-
-    request.onsuccess = () => {
-      records = request.result as StoredLibraryAsset[];
-    };
-
-    request.onerror = () => {
-      reject(
-        request.error ||
-          new Error("Could not read Sound Library assets.")
-      );
-    };
-
-    transaction.oncomplete = () => resolve(records);
-
-    transaction.onerror = () => {
-      reject(
-        transaction.error ||
-          new Error("Could not read Sound Library assets.")
-      );
-    };
-  });
-}
-
-function writeAssets(
-  database: IDBDatabase,
-  assets: StoredLibraryAsset[]
-): Promise<void> {
-  if (assets.length === 0) {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve, reject) => {
-    const transaction = database.transaction(
-      LIBRARY_STORE,
-      "readwrite"
-    );
-
-    const store = transaction.objectStore(LIBRARY_STORE);
-
-    for (const asset of assets) {
-      store.put(asset);
-    }
-
-    transaction.oncomplete = () => resolve();
-
-    transaction.onerror = () => {
-      reject(
-        transaction.error ||
-          new Error("Could not save imported audio assets.")
-      );
-    };
-
-    transaction.onabort = () => {
-      reject(
-        transaction.error ||
-          new Error("Saving imported audio assets was interrupted.")
-      );
-    };
-  });
-}
-
 function readAllPacks(
   database: IDBDatabase
 ): Promise<SamplePackRecord[]> {
@@ -285,6 +165,13 @@ function readAllPacks(
       reject(
         transaction.error ||
           new Error("Could not load installed sample packs.")
+      );
+    };
+
+    transaction.onabort = () => {
+      reject(
+        transaction.error ||
+          new Error("Loading installed sample packs was interrupted.")
       );
     };
   });
@@ -340,8 +227,19 @@ function deletePackRecord(
           new Error("Could not remove sample pack.")
       );
     };
+
+    transaction.onabort = () => {
+      reject(
+        transaction.error ||
+          new Error("Removing the sample pack was interrupted.")
+      );
+    };
   });
 }
+
+/* =========================================================
+   HASHING
+========================================================= */
 
 async function hashBlob(blob: Blob): Promise<string> {
   if (
@@ -365,6 +263,10 @@ async function hashBlob(blob: Blob): Promise<string> {
     .join("");
 }
 
+/* =========================================================
+   FILE HELPERS
+========================================================= */
+
 function getExtension(path: string): string {
   const filename = path.split(/[\\/]/).pop() || "";
   const dotIndex = filename.lastIndexOf(".");
@@ -385,7 +287,11 @@ function getSafeFilename(path: string): string {
     ?.replace(/[\u0000-\u001f\u007f]/g, "")
     .trim();
 
-  if (!filename || filename === "." || filename === "..") {
+  if (
+    !filename ||
+    filename === "." ||
+    filename === ".."
+  ) {
     return "audio-sample";
   }
 
@@ -480,13 +386,19 @@ function detectCategory(path: string): SampleCategory {
   return "Unsorted";
 }
 
-function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+function copyToArrayBuffer(
+  bytes: Uint8Array
+): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
 
   copy.set(bytes);
 
   return copy.buffer;
 }
+
+/* =========================================================
+   ZIP EXTRACTION
+========================================================= */
 
 async function extractAudioFiles(
   archive: File
@@ -501,100 +413,86 @@ async function extractAudioFiles(
     skippedFiles: 0
   };
 
-  const files = await new Promise<Record<string, Uint8Array>>(
-    (resolve, reject) => {
-      unzip(
-        bytes,
-        {
-          filter: (file) => {
-            const path = file.name;
+  const files = await new Promise<
+    Record<string, Uint8Array>
+  >((resolve, reject) => {
+    unzip(
+      bytes,
+      {
+        filter: (file) => {
+          const path = file.name;
 
-            if (!path || path.endsWith("/")) {
-              return false;
-            }
-
-            const filename = getSafeFilename(path);
-
-            if (
-              path.includes("/__MACOSX/") ||
-              filename.startsWith("._")
-            ) {
-              return false;
-            }
-
-            const extension = getExtension(path);
-
-            if (!SUPPORTED_AUDIO_EXTENSIONS.has(extension)) {
-              limits.skippedFiles++;
-              return false;
-            }
-
-            if (
-              file.compression !== 0 &&
-              file.compression !== 8
-            ) {
-              limits.skippedFiles++;
-              return false;
-            }
-
-            if (
-              file.originalSize <= 0 ||
-              file.originalSize > MAX_AUDIO_FILE_SIZE
-            ) {
-              limits.skippedFiles++;
-              return false;
-            }
-
-            if (
-              limits.acceptedFiles >= MAX_AUDIO_FILES ||
-              limits.extractedBytes + file.originalSize >
-                MAX_TOTAL_AUDIO_SIZE
-            ) {
-              limits.skippedFiles++;
-              return false;
-            }
-
-            limits.acceptedFiles++;
-            limits.extractedBytes += file.originalSize;
-
-            return true;
-          }
-        },
-        (error, extracted) => {
-          if (error) {
-            reject(error);
-            return;
+          if (!path || path.endsWith("/")) {
+            return false;
           }
 
-          resolve(extracted || {});
+          const filename = getSafeFilename(path);
+
+          if (
+            path.includes("/__MACOSX/") ||
+            filename.startsWith("._")
+          ) {
+            return false;
+          }
+
+          const extension = getExtension(path);
+
+          if (!SUPPORTED_AUDIO_EXTENSIONS.has(extension)) {
+            limits.skippedFiles++;
+            return false;
+          }
+
+          if (
+            file.compression !== 0 &&
+            file.compression !== 8
+          ) {
+            limits.skippedFiles++;
+            return false;
+          }
+
+          if (
+            file.originalSize <= 0 ||
+            file.originalSize > MAX_AUDIO_FILE_SIZE
+          ) {
+            limits.skippedFiles++;
+            return false;
+          }
+
+          if (
+            limits.acceptedFiles >= MAX_AUDIO_FILES ||
+            limits.extractedBytes + file.originalSize >
+              MAX_TOTAL_AUDIO_SIZE
+          ) {
+            limits.skippedFiles++;
+            return false;
+          }
+
+          limits.acceptedFiles++;
+          limits.extractedBytes += file.originalSize;
+
+          return true;
         }
-      );
-    }
-  );
+      },
+      (error, extracted) => {
+        if (error) {
+          reject(error);
+          return;
+        }
 
-  return { files, limits };
-}
+        resolve(extracted || {});
+      }
+    );
+  });
 
-function makeStoredAsset(
-  id: string,
-  name: string,
-  category: SampleCategory,
-  mimeType: string,
-  blob: Blob,
-  contentHash: string
-): StoredLibraryAsset {
   return {
-    id,
-    name,
-    type: mimeType,
-    size: blob.size,
-    category,
-    favorite: false,
-    createdAt: new Date().toISOString(),
-    blob,
-    contentHash
+    files,
+    limits
   };
 }
+
+/* =========================================================
+   PUBLIC SAMPLE PACK API
+========================================================= */
 
 export async function listSamplePacks(): Promise<
   SamplePackRecord[]
@@ -612,6 +510,12 @@ export async function listSamplePacks(): Promise<
   }
 }
 
+/**
+ * Imports audio files from a ZIP archive.
+ *
+ * Audio Blobs are registered only through StudioLibrary.
+ * This module stores pack metadata and references, not audio assets.
+ */
 export async function importSamplePack(
   archive: File
 ): Promise<SamplePackImportResult> {
@@ -635,7 +539,9 @@ export async function importSamplePack(
   const packDatabase = await openPackDatabase();
 
   try {
-    const installedPacks = await readAllPacks(packDatabase);
+    const installedPacks = await readAllPacks(
+      packDatabase
+    );
 
     if (
       installedPacks.some(
@@ -651,7 +557,6 @@ export async function importSamplePack(
   }
 
   const extracted = await extractAudioFiles(archive);
-
   const entries = Object.entries(extracted.files);
 
   if (entries.length === 0) {
@@ -660,47 +565,8 @@ export async function importSamplePack(
     );
   }
 
-  const libraryDatabase = await openLibraryDatabase();
-
-  let packDatabaseForWrite: IDBDatabase | null = null;
-
-  try {
-    const existingAssets = await readAllAssets(
-      libraryDatabase
-    );
-
-    const assetIdByHash = new Map<string, string>();
-
-    const assetsToUpdate: StoredLibraryAsset[] = [];
-
-    for (const asset of existingAssets) {
-      if (!(asset.blob instanceof Blob)) {
-        continue;
-      }
-
-      const contentHash =
-        asset.contentHash || await hashBlob(asset.blob);
-
-      if (!asset.contentHash) {
-        assetsToUpdate.push({
-          ...asset,
-          contentHash
-        });
-      }
-
-      if (!assetIdByHash.has(contentHash)) {
-        assetIdByHash.set(contentHash, asset.id);
-      }
-    }
-
-    const newAssets: StoredLibraryAsset[] = [];
-
-    const packItems: SamplePackItem[] = [];
-
-    let reusedAssetsCount = 0;
-    let totalAudioSize = 0;
-
-    for (const [sourcePath, bytes] of entries) {
+  const preparedFiles: PreparedAudioFile[] = entries.map(
+    ([sourcePath, bytes]) => {
       const name = getSafeFilename(sourcePath);
       const mimeType = getMimeType(name);
       const category = detectCategory(sourcePath);
@@ -710,97 +576,138 @@ export async function importSamplePack(
         { type: mimeType }
       );
 
-      const contentHash = await hashBlob(blob);
+      return {
+        sourcePath,
+        name,
+        mimeType,
+        category,
+        blob
+      };
+    }
+  );
 
-      const existingAssetId =
-        assetIdByHash.get(contentHash);
+  /*
+   * All extracted audio files are registered through the
+   * central StudioLibrary API. Hashing and deduplication happen
+   * there, not inside SamplePackManager.
+   */
+  const registrations = await registerStudioAudioAssets(
+    preparedFiles.map((file) => ({
+      blob: file.blob,
+      name: file.name,
+      mimeType: file.mimeType,
+      category: file.category,
+      createdAt: new Date().toISOString()
+    }))
+  );
 
-      let assetId: string;
+  if (registrations.length !== preparedFiles.length) {
+    throw new Error(
+      "The audio library did not register every extracted file."
+    );
+  }
 
-      if (existingAssetId) {
-        assetId = existingAssetId;
-        reusedAssetsCount++;
-      } else {
-        assetId = crypto.randomUUID();
+  let newAssetsCount = 0;
+  let reusedAssetsCount = 0;
+  let totalAudioSize = 0;
 
-        const storedAsset = makeStoredAsset(
-          assetId,
-          name,
-          category,
-          mimeType,
-          blob,
-          contentHash
+  const packItems: SamplePackItem[] = preparedFiles.map(
+    (file, index) => {
+      const registration = registrations[index];
+
+      if (!registration) {
+        throw new Error(
+          `Could not register "${file.name}" from the sample pack.`
         );
-
-        newAssets.push(storedAsset);
-
-        assetIdByHash.set(contentHash, assetId);
       }
 
-      packItems.push({
-        assetId,
-        name,
-        sourcePath,
-        mimeType,
-        size: blob.size,
-        category
-      });
+      if (registration.created) {
+        newAssetsCount++;
+      } else {
+        reusedAssetsCount++;
+      }
 
-      totalAudioSize += blob.size;
+      totalAudioSize += file.blob.size;
+
+      return {
+        assetId: registration.assetId,
+        name: file.name,
+        sourcePath: file.sourcePath,
+        mimeType: file.mimeType,
+        size: file.blob.size,
+        category: file.category
+      };
     }
+  );
 
-    await writeAssets(
-      libraryDatabase,
-      [...assetsToUpdate, ...newAssets]
-    );
+  const archiveName = archive.name.replace(/\.zip$/i, "");
 
-    const archiveName = archive.name.replace(/\.zip$/i, "");
+  const pack: SamplePackRecord = {
+    id: crypto.randomUUID(),
+    name: archiveName || "Untitled sample pack",
+    archiveName: archive.name,
+    archiveHash,
+    installedAt: new Date().toISOString(),
+    items: packItems,
+    totalAudioSize,
+    newAssetsCount,
+    reusedAssetsCount,
+    skippedCount: extracted.limits.skippedFiles
+  };
 
-    const pack: SamplePackRecord = {
-      id: crypto.randomUUID(),
-      name: archiveName || "Untitled sample pack",
-      archiveName: archive.name,
-      archiveHash,
-      installedAt: new Date().toISOString(),
-      items: packItems,
-      totalAudioSize,
-      newAssetsCount: newAssets.length,
-      reusedAssetsCount,
-      skippedCount: extracted.limits.skippedFiles
-    };
+  const packDatabaseForWrite = await openPackDatabase();
 
-    packDatabaseForWrite = await openPackDatabase();
-
+  try {
     await writePack(
       packDatabaseForWrite,
       pack
     );
-
-    return {
-      pack,
-      newAssetsCount: newAssets.length,
-      reusedAssetsCount,
-      skippedCount: extracted.limits.skippedFiles
-    };
   } finally {
-    libraryDatabase.close();
-    packDatabaseForWrite?.close();
+    packDatabaseForWrite.close();
   }
+
+  return {
+    pack,
+    newAssetsCount,
+    reusedAssetsCount,
+    skippedCount: extracted.limits.skippedFiles
+  };
 }
 
+/**
+ * Removes only the pack record.
+ *
+ * The audio assets are deliberately retained in Sound Library.
+ * Safe asset deletion is handled separately by StudioDataIntegrity.
+ */
 export async function removeSamplePack(
   id: string
 ): Promise<void> {
+  if (!id.trim()) {
+    throw new Error("A sample pack ID is required.");
+  }
+
   const database = await openPackDatabase();
 
   try {
+    const packs = await readAllPacks(database);
+    const packExists = packs.some((pack) => pack.id === id);
+
+    if (!packExists) {
+      throw new Error(
+        "This sample pack no longer exists."
+      );
+    }
+
     await deletePackRecord(database, id);
   } finally {
     database.close();
   }
 }
 
-export function formatSamplePackSize(bytes: number): string {
+export function formatSamplePackSize(
+  bytes: number
+): string {
   if (bytes < 1024) {
     return `${bytes} B`;
   }

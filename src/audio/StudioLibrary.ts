@@ -1,3 +1,8 @@
+import {
+  protectStudioImport,
+  getStudioImportError
+} from "./ImportProtection";
+
 export type StudioLibraryMigrationReport = {
   alreadyMigrated: boolean;
   libraryAssetsIndexed: number;
@@ -7,6 +12,34 @@ export type StudioLibraryMigrationReport = {
   duplicateFilesLinked: number;
   skippedRecords: number;
 };
+
+export interface StudioAudioAsset {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
+  category: string;
+  favorite: boolean;
+  createdAt: string;
+}
+
+export interface StudioAudioAssetInput {
+  blob: Blob;
+  name: string;
+  mimeType?: string;
+  category?: string;
+  createdAt?: string;
+}
+
+export interface StudioAudioAssetRegistration {
+  assetId: string;
+  contentHash: string;
+  created: boolean;
+}
+
+export type StudioAudioAssetPatch = Partial<
+  Pick<StudioAudioAsset, "name" | "category" | "favorite">
+>;
 
 export interface StudioDrumSampleMapping {
   id: string;
@@ -91,6 +124,8 @@ type LibraryAssetInput = {
   createdAt: string;
 };
 
+type RegisteredAsset = StudioAudioAssetRegistration;
+
 type DrumSampleInput = {
   lane: StudioDrumSampleMapping["lane"];
   name: string;
@@ -107,12 +142,6 @@ type PianoSampleInput = {
   velocityMin: number;
   velocityMax: number;
   createdAt: string;
-};
-
-type RegisteredAsset = {
-  assetId: string;
-  contentHash: string;
-  created: boolean;
 };
 
 type UnifiedStore =
@@ -138,6 +167,10 @@ const MIGRATION_KEY = "legacy-sample-migration-v1";
 let initializationPromise: Promise<StudioLibraryMigrationReport> | null =
   null;
 
+/* =========================================================
+   DATABASE CONNECTION
+========================================================= */
+
 function openLocalDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(
@@ -148,15 +181,10 @@ function openLocalDatabase(): Promise<IDBDatabase> {
     request.onupgradeneeded = () => {
       const database = request.result;
 
-      if (
-        !database.objectStoreNames.contains(
-          LOCAL_ASSET_STORE
-        )
-      ) {
-        database.createObjectStore(
-          LOCAL_ASSET_STORE,
-          { keyPath: "id" }
-        );
+      if (!database.objectStoreNames.contains(LOCAL_ASSET_STORE)) {
+        database.createObjectStore(LOCAL_ASSET_STORE, {
+          keyPath: "id"
+        });
       }
     };
 
@@ -243,6 +271,10 @@ function openUnifiedDatabase(): Promise<IDBDatabase> {
   });
 }
 
+/* =========================================================
+   INDEXEDDB HELPERS
+========================================================= */
+
 function readAll<T>(
   database: IDBDatabase,
   storeName: string
@@ -253,9 +285,7 @@ function readAll<T>(
       "readonly"
     );
 
-    const request = transaction
-      .objectStore(storeName)
-      .getAll();
+    const request = transaction.objectStore(storeName).getAll();
 
     let records: T[] = [];
 
@@ -299,9 +329,7 @@ function readOne<T>(
       "readonly"
     );
 
-    const request = transaction
-      .objectStore(storeName)
-      .get(key);
+    const request = transaction.objectStore(storeName).get(key);
 
     let record: T | null = null;
 
@@ -389,6 +417,10 @@ function deleteOne(
   });
 }
 
+/* =========================================================
+   HASHING
+========================================================= */
+
 function hashBlob(blob: Blob): Promise<string> {
   if (
     typeof crypto === "undefined" ||
@@ -410,6 +442,10 @@ function hashBlob(blob: Blob): Promise<string> {
         .join("")
     );
 }
+
+/* =========================================================
+   LEGACY DATABASE MIGRATION
+========================================================= */
 
 async function readLegacyStore<T>(
   databaseName: string,
@@ -506,6 +542,10 @@ async function readLegacyStore<T>(
     };
   });
 }
+
+/* =========================================================
+   LIBRARY ASSET INDEX
+========================================================= */
 
 function isDrumLane(
   lane: unknown
@@ -609,6 +649,10 @@ async function indexExistingLibraryAssets(
   };
 }
 
+/* =========================================================
+   MASTER AUDIO ASSET REGISTRATION
+========================================================= */
+
 async function registerAssetInOpenDatabases(
   localDatabase: IDBDatabase,
   unifiedDatabase: IDBDatabase,
@@ -691,7 +735,16 @@ async function registerMasterAsset(
   blob: Blob,
   input: LibraryAssetInput
 ): Promise<RegisteredAsset> {
+  await protectStudioImport([
+    {
+      blob,
+      name: input.name,
+      mimeType: input.mimeType
+    }
+  ]);
+
   const localDatabase = await openLocalDatabase();
+
   let unifiedDatabase: IDBDatabase | null = null;
 
   try {
@@ -709,11 +762,227 @@ async function registerMasterAsset(
       blob,
       input
     );
+  } catch (error) {
+    throw getStudioImportError(error);
   } finally {
     localDatabase.close();
     unifiedDatabase?.close();
   }
 }
+
+/* =========================================================
+   PUBLIC AUDIO LIBRARY API
+========================================================= */
+
+/**
+ * Registers one audio file in the master library.
+ * Duplicate audio is detected by SHA-256.
+ */
+export async function registerStudioAudioAsset(
+  blob: Blob,
+  input: Omit<StudioAudioAssetInput, "blob">
+): Promise<StudioAudioAssetRegistration> {
+  const results = await registerStudioAudioAssets([
+    {
+      blob,
+      ...input
+    }
+  ]);
+
+  const result = results[0];
+
+  if (!result) {
+    throw new Error(
+      "The audio asset could not be registered."
+    );
+  }
+
+  return result;
+}
+
+/**
+ * Registers multiple audio files.
+ *
+ * The entire batch is validated and checked against browser
+ * storage before the first new audio asset is written.
+ *
+ * Individual write failures may still leave earlier files
+ * registered. Such files remain valid library assets and
+ * can be safely reused when the batch is retried.
+ */
+export async function registerStudioAudioAssets(
+  inputs: StudioAudioAssetInput[]
+): Promise<StudioAudioAssetRegistration[]> {
+  if (inputs.length === 0) {
+    return [];
+  }
+
+  await initializeStudioLibrary();
+
+  await protectStudioImport(
+    inputs.map((input) => ({
+      blob: input.blob,
+      name: input.name,
+      mimeType: input.mimeType
+    }))
+  );
+
+  const localDatabase = await openLocalDatabase();
+
+  let unifiedDatabase: IDBDatabase | null = null;
+
+  try {
+    unifiedDatabase = await openUnifiedDatabase();
+
+    const indexed = await indexExistingLibraryAssets(
+      localDatabase,
+      unifiedDatabase
+    );
+
+    const results: StudioAudioAssetRegistration[] = [];
+
+    for (const input of inputs) {
+      const registration = await registerAssetInOpenDatabases(
+        localDatabase,
+        unifiedDatabase,
+        indexed.assetIdByHash,
+        input.blob,
+        {
+          name: input.name.trim(),
+          mimeType:
+            input.mimeType ||
+            input.blob.type ||
+            "audio/unknown",
+          category: input.category || "Unsorted",
+          createdAt:
+            input.createdAt || new Date().toISOString()
+        }
+      );
+
+      results.push(registration);
+    }
+
+    return results;
+  } catch (error) {
+    throw getStudioImportError(error);
+  } finally {
+    localDatabase.close();
+    unifiedDatabase?.close();
+  }
+}
+
+/**
+ * Returns library metadata without loading audio Blobs.
+ */
+export async function listStudioAudioAssets(): Promise<
+  StudioAudioAsset[]
+> {
+  await initializeStudioLibrary();
+
+  const database = await openLocalDatabase();
+
+  try {
+    const assets = await readAll<StoredLibraryAsset>(
+      database,
+      LOCAL_ASSET_STORE
+    );
+
+    return assets
+      .map((asset) => ({
+        id: asset.id,
+        name: asset.name,
+        type: asset.type,
+        size: asset.size,
+        category: asset.category,
+        favorite: asset.favorite,
+        createdAt: asset.createdAt
+      }))
+      .sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt)
+      );
+  } finally {
+    database.close();
+  }
+}
+
+/**
+ * Reads the Blob for playback or audio processing.
+ */
+export async function getStudioAudioBlob(
+  assetId: string
+): Promise<Blob | null> {
+  if (!assetId.trim()) {
+    return null;
+  }
+
+  const database = await openLocalDatabase();
+
+  try {
+    const asset = await readOne<StoredLibraryAsset>(
+      database,
+      LOCAL_ASSET_STORE,
+      assetId
+    );
+
+    return asset?.blob || null;
+  } finally {
+    database.close();
+  }
+}
+
+/**
+ * Updates metadata without changing the audio Blob or content hash.
+ */
+export async function updateStudioAudioAsset(
+  assetId: string,
+  patch: StudioAudioAssetPatch
+): Promise<void> {
+  if (!assetId.trim()) {
+    throw new Error("An audio asset ID is required.");
+  }
+
+  if (
+    patch.name !== undefined &&
+    !patch.name.trim()
+  ) {
+    throw new Error("An audio file name cannot be empty.");
+  }
+
+  const database = await openLocalDatabase();
+
+  try {
+    const asset = await readOne<StoredLibraryAsset>(
+      database,
+      LOCAL_ASSET_STORE,
+      assetId
+    );
+
+    if (!asset) {
+      throw new Error(
+        "This audio file no longer exists in the local library."
+      );
+    }
+
+    await writeOne<StoredLibraryAsset>(
+      database,
+      LOCAL_ASSET_STORE,
+      {
+        ...asset,
+        ...patch,
+        name:
+          patch.name !== undefined
+            ? patch.name.trim()
+            : asset.name
+      }
+    );
+  } finally {
+    database.close();
+  }
+}
+
+/* =========================================================
+   LEGACY SAMPLE MIGRATION
+========================================================= */
 
 async function migrateDrumSamples(
   localDatabase: IDBDatabase,
@@ -737,8 +1006,11 @@ async function migrateDrumSamples(
       )
     ]);
 
-  const existingIds = new Set(
-    existingMappings.map((sample) => sample.id)
+  const existingById = new Map(
+    existingMappings.map((sample) => [
+      sample.id,
+      sample
+    ])
   );
 
   let migrated = 0;
@@ -757,8 +1029,18 @@ async function migrateDrumSamples(
       continue;
     }
 
-    if (existingIds.has(sample.id)) {
-      continue;
+    const existingMapping = existingById.get(sample.id);
+
+    if (existingMapping) {
+      const existingAsset = await readOne<StoredLibraryAsset>(
+        localDatabase,
+        LOCAL_ASSET_STORE,
+        existingMapping.assetId
+      );
+
+      if (existingAsset?.blob instanceof Blob) {
+        continue;
+      }
     }
 
     const createdAt =
@@ -806,7 +1088,7 @@ async function migrateDrumSamples(
       mapping
     );
 
-    existingIds.add(sample.id);
+    existingById.set(sample.id, mapping);
     migrated++;
 
     if (asset.created) {
@@ -846,8 +1128,11 @@ async function migratePianoSamples(
       )
     ]);
 
-  const existingIds = new Set(
-    existingMappings.map((sample) => sample.id)
+  const existingById = new Map(
+    existingMappings.map((sample) => [
+      sample.id,
+      sample
+    ])
   );
 
   let migrated = 0;
@@ -865,8 +1150,18 @@ async function migratePianoSamples(
       continue;
     }
 
-    if (existingIds.has(sample.id)) {
-      continue;
+    const existingMapping = existingById.get(sample.id);
+
+    if (existingMapping) {
+      const existingAsset = await readOne<StoredLibraryAsset>(
+        localDatabase,
+        LOCAL_ASSET_STORE,
+        existingMapping.assetId
+      );
+
+      if (existingAsset?.blob instanceof Blob) {
+        continue;
+      }
     }
 
     const createdAt =
@@ -921,7 +1216,7 @@ async function migratePianoSamples(
       mapping
     );
 
-    existingIds.add(sample.id);
+    existingById.set(sample.id, mapping);
     migrated++;
 
     if (asset.created) {
@@ -939,6 +1234,10 @@ async function migratePianoSamples(
   };
 }
 
+/* =========================================================
+   LIBRARY INITIALIZATION
+========================================================= */
+
 async function runMigration(): Promise<StudioLibraryMigrationReport> {
   if (typeof indexedDB === "undefined") {
     throw new Error(
@@ -947,6 +1246,7 @@ async function runMigration(): Promise<StudioLibraryMigrationReport> {
   }
 
   const localDatabase = await openLocalDatabase();
+
   let unifiedDatabase: IDBDatabase | null = null;
 
   try {
@@ -1026,23 +1326,9 @@ export function initializeStudioLibrary(): Promise<StudioLibraryMigrationReport>
   return initializationPromise;
 }
 
-export async function getStudioAudioBlob(
-  assetId: string
-): Promise<Blob | null> {
-  const database = await openLocalDatabase();
-
-  try {
-    const asset = await readOne<StoredLibraryAsset>(
-      database,
-      LOCAL_ASSET_STORE,
-      assetId
-    );
-
-    return asset?.blob || null;
-  } finally {
-    database.close();
-  }
-}
+/* =========================================================
+   DRUM SAMPLE MAPPINGS
+========================================================= */
 
 export async function listDrumSampleMappings(): Promise<
   StudioDrumSampleMapping[]
@@ -1143,6 +1429,10 @@ export async function removeDrumSampleMapping(
     database.close();
   }
 }
+
+/* =========================================================
+   PIANO SAMPLE MAPPINGS
+========================================================= */
 
 export async function listPianoSampleMappings(): Promise<
   StudioPianoSampleMapping[]

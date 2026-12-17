@@ -1,0 +1,1767 @@
+/* =========================================================
+   STUDIO — BACKUP & RESTORE
+   Exports and restores projects, audio assets, mappings,
+   Sample Packs and project-local storage.
+========================================================= */
+
+import {
+  Zip,
+  ZipPassThrough,
+  Unzip,
+  UnzipInflate,
+  strFromU8,
+  strToU8
+} from "fflate";
+
+import {
+  getStudioAudioBlob,
+  initializeStudioLibrary,
+  listStudioAudioAssets,
+  listDrumSampleMappings,
+  listPianoSampleMappings,
+  registerStudioAudioAsset,
+  registerDrumSample,
+  registerPianoSample
+} from "./StudioLibrary";
+
+import type {
+  StudioAudioAsset,
+  StudioDrumSampleMapping,
+  StudioPianoSampleMapping
+} from "./StudioLibrary";
+
+import {
+  listSamplePacks
+} from "./SamplePackManager";
+
+import type {
+  SamplePackRecord
+} from "./SamplePackManager";
+
+/* =========================================================
+   PUBLIC TYPES
+========================================================= */
+
+export type StudioBackupProgress = {
+  phase: "export" | "restore";
+  message: string;
+  current: number;
+  total: number;
+  percent: number;
+};
+
+export interface StudioBackupRestoreResult {
+  assetsRegistered: number;
+  newAssets: number;
+  reusedAssets: number;
+
+  drumMappings: number;
+  pianoMappings: number;
+
+  samplePacks: number;
+
+  projectsAdded: number;
+  projectDataKeysAdded: number;
+
+  warnings: string[];
+}
+
+type LocalStorageBackupEntry = {
+  key: string;
+  value: string;
+};
+
+type BackupAsset = StudioAudioAsset & {
+  path: string;
+};
+
+type StudioBackupManifest = {
+  format: "studio-backup";
+  version: 1;
+  createdAt: string;
+
+  assets: BackupAsset[];
+
+  drumMappings: StudioDrumSampleMapping[];
+  pianoMappings: StudioPianoSampleMapping[];
+
+  samplePacks: SamplePackRecord[];
+
+  localStorage: LocalStorageBackupEntry[];
+};
+
+/* =========================================================
+   CONSTANTS
+========================================================= */
+
+const BACKUP_FORMAT = "studio-backup";
+const BACKUP_VERSION = 1;
+
+const MANIFEST_PATH = "manifest.json";
+
+const PACK_DATABASE_NAME = "studio-sample-packs";
+const PACK_DATABASE_VERSION = 1;
+const PACK_STORE_NAME = "packs";
+
+const MAX_BACKUP_ARCHIVE_BYTES = 3_500_000_000;
+const MAX_BACKUP_AUDIO_BYTES = 3_000_000_000;
+const MAX_SINGLE_ASSET_BYTES = 512 * 1024 * 1024;
+
+const MAX_BACKUP_ASSETS = 10_000;
+const MAX_ARCHIVE_ENTRIES = 10_100;
+const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
+
+const PROJECT_REGISTRY_KEY = "studio-projects";
+
+/* =========================================================
+   INTERNAL TYPES
+========================================================= */
+
+type ManifestReference = {
+  current: StudioBackupManifest | null;
+};
+
+type PackDatabaseRecord = SamplePackRecord;
+
+type ProjectStorageRestoreResult = {
+  projectsAdded: number;
+  projectDataKeysAdded: number;
+};
+
+/* =========================================================
+   GENERAL HELPERS
+========================================================= */
+
+function isRecord(
+  value: unknown
+): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+function toError(value: unknown): Error {
+  if (value instanceof Error) {
+    return value;
+  }
+
+  return new Error(
+    typeof value === "string"
+      ? value
+      : "An unknown backup error occurred."
+  );
+}
+
+function reportProgress(
+  callback:
+    | ((progress: StudioBackupProgress) => void)
+    | undefined,
+  progress: StudioBackupProgress
+): void {
+  try {
+    callback?.(progress);
+  } catch (error) {
+    console.warn(
+      "Backup progress callback failed:",
+      error
+    );
+  }
+}
+
+function clampPercent(
+  current: number,
+  total: number
+): number {
+  if (total <= 0) {
+    return 0;
+  }
+
+  return Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round((current / total) * 100)
+    )
+  );
+}
+
+/* =========================================================
+   LOCAL STORAGE EXPORT
+========================================================= */
+
+function readStudioLocalStorage(): LocalStorageBackupEntry[] {
+  if (typeof localStorage === "undefined") {
+    throw new Error(
+      "Local storage is unavailable. Studio cannot create a complete backup."
+    );
+  }
+
+  const entries: LocalStorageBackupEntry[] = [];
+
+  try {
+    const keys: string[] = [];
+
+    for (
+      let index = 0;
+      index < localStorage.length;
+      index++
+    ) {
+      const key = localStorage.key(index);
+
+      if (key?.startsWith("studio-")) {
+        keys.push(key);
+      }
+    }
+
+    for (const key of keys) {
+      const value = localStorage.getItem(key);
+
+      if (value !== null) {
+        entries.push({
+          key,
+          value
+        });
+      }
+    }
+  } catch (error) {
+    throw new Error(
+      `Could not read Studio project data: ${toError(error).message}`
+    );
+  }
+
+  return entries;
+}
+
+/* =========================================================
+   ZIP STREAM WRITER
+========================================================= */
+
+async function addBlobToZip(
+  zip: Zip,
+  path: string,
+  blob: Blob
+): Promise<void> {
+  const entry = new ZipPassThrough(path);
+
+  zip.add(entry);
+
+  if (typeof blob.stream !== "function") {
+    const buffer = new Uint8Array(
+      await blob.arrayBuffer()
+    );
+
+    entry.push(buffer, true);
+
+    return;
+  }
+
+  const reader = blob.stream().getReader();
+
+  try {
+    while (true) {
+      const result = await reader.read();
+
+      if (result.done) {
+        entry.push(new Uint8Array(0), true);
+        break;
+      }
+
+      if (result.value) {
+        entry.push(result.value);
+      }
+    }
+  } catch (error) {
+    try {
+      await reader.cancel();
+    } catch {
+      // The source stream may already be closed.
+    }
+
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/* =========================================================
+   CREATE BACKUP
+========================================================= */
+
+export async function createStudioBackup(
+  onProgress?: (
+    progress: StudioBackupProgress
+  ) => void
+): Promise<Blob> {
+  await initializeStudioLibrary();
+
+  reportProgress(onProgress, {
+    phase: "export",
+    message: "Reading Studio project data...",
+    current: 0,
+    total: 1,
+    percent: 0
+  });
+
+  const [
+    assets,
+    drumMappings,
+    pianoMappings,
+    samplePacks
+  ] = await Promise.all([
+    listStudioAudioAssets(),
+    listDrumSampleMappings(),
+    listPianoSampleMappings(),
+    listSamplePacks()
+  ]);
+
+  if (assets.length > MAX_BACKUP_ASSETS) {
+    throw new Error(
+      `The library contains ${assets.length} assets. The current backup limit is ${MAX_BACKUP_ASSETS}.`
+    );
+  }
+
+  const localStorageEntries =
+    readStudioLocalStorage();
+
+  const backupAssets: BackupAsset[] = assets.map(
+    (asset, index) => ({
+      ...asset,
+      path: `assets/${String(index).padStart(6, "0")}.bin`
+    })
+  );
+
+  const manifest: StudioBackupManifest = {
+    format: BACKUP_FORMAT,
+    version: BACKUP_VERSION,
+    createdAt: new Date().toISOString(),
+
+    assets: backupAssets,
+
+    drumMappings,
+    pianoMappings,
+
+    samplePacks,
+
+    localStorage: localStorageEntries
+  };
+
+  const manifestBytes = strToU8(
+    JSON.stringify(manifest)
+  );
+
+  if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
+    throw new Error(
+      "The Studio project manifest is too large to export safely."
+    );
+  }
+
+  const outputParts: BlobPart[] = [];
+
+  const zip = new Zip();
+
+  const outputPromise = new Promise<Blob>(
+    (resolve, reject) => {
+      zip.ondata = (
+        error,
+        data,
+        final
+      ) => {
+        if (error) {
+          reject(toError(error));
+          return;
+        }
+
+        if (data && data.byteLength > 0) {
+          const copy = new Uint8Array(data.byteLength);
+
+          copy.set(data);
+
+          outputParts.push(copy.buffer);
+        }
+
+        if (final) {
+          resolve(
+            new Blob(outputParts, {
+              type: "application/zip"
+            })
+          );
+        }
+      };
+    }
+  );
+
+  const manifestFile = new ZipPassThrough(
+    MANIFEST_PATH
+  );
+
+  zip.add(manifestFile);
+
+  manifestFile.push(manifestBytes, true);
+
+  let totalAudioBytes = 0;
+
+  try {
+    for (
+      let index = 0;
+      index < backupAssets.length;
+      index++
+    ) {
+      const asset = backupAssets[index];
+
+      reportProgress(onProgress, {
+        phase: "export",
+        message: `Preparing audio: ${asset.name}`,
+        current: index,
+        total: backupAssets.length,
+        percent: clampPercent(
+          index,
+          backupAssets.length
+        )
+      });
+
+      const blob = await getStudioAudioBlob(
+        asset.id
+      );
+
+      if (!blob) {
+        throw new Error(
+          `Audio file "${asset.name}" is missing from local storage. Backup was stopped.`
+        );
+      }
+
+      if (blob.size !== asset.size) {
+        throw new Error(
+          `Audio file "${asset.name}" has an unexpected size. Backup was stopped.`
+        );
+      }
+
+      if (blob.size > MAX_SINGLE_ASSET_BYTES) {
+        throw new Error(
+          `Audio file "${asset.name}" exceeds the safe backup file size limit.`
+        );
+      }
+
+      totalAudioBytes += blob.size;
+
+      if (totalAudioBytes > MAX_BACKUP_AUDIO_BYTES) {
+        throw new Error(
+          "The total audio library is too large for one Studio backup."
+        );
+      }
+
+      await addBlobToZip(
+        zip,
+        asset.path,
+        blob
+      );
+    }
+
+    reportProgress(onProgress, {
+      phase: "export",
+      message: "Finalizing Studio backup...",
+      current: backupAssets.length,
+      total: backupAssets.length,
+      percent: 100
+    });
+
+    zip.end();
+
+    return await outputPromise;
+  } catch (error) {
+    try {
+      zip.terminate();
+    } catch {
+      // ZIP stream may already be terminated.
+    }
+
+    throw error;
+  }
+}
+
+/* =========================================================
+   MANIFEST VALIDATION
+========================================================= */
+
+function validateManifest(
+  value: unknown
+): asserts value is StudioBackupManifest {
+  if (!isRecord(value)) {
+    throw new Error(
+      "The selected file does not contain a valid Studio backup manifest."
+    );
+  }
+
+  if (
+    value.format !== BACKUP_FORMAT ||
+    value.version !== BACKUP_VERSION
+  ) {
+    throw new Error(
+      "Unsupported Studio backup format or version."
+    );
+  }
+
+  if (
+    !Array.isArray(value.assets) ||
+    !Array.isArray(value.drumMappings) ||
+    !Array.isArray(value.pianoMappings) ||
+    !Array.isArray(value.samplePacks) ||
+    !Array.isArray(value.localStorage)
+  ) {
+    throw new Error(
+      "The Studio backup manifest is incomplete."
+    );
+  }
+
+  if (value.assets.length > MAX_BACKUP_ASSETS) {
+    throw new Error(
+      "The backup contains too many audio assets."
+    );
+  }
+
+  const assetIds = new Set<string>();
+  const assetPaths = new Set<string>();
+
+  for (const asset of value.assets) {
+    if (
+      !isRecord(asset) ||
+      typeof asset.id !== "string" ||
+      !asset.id.trim() ||
+      typeof asset.name !== "string" ||
+      typeof asset.type !== "string" ||
+      typeof asset.size !== "number" ||
+      !Number.isSafeInteger(asset.size) ||
+      asset.size < 0 ||
+      typeof asset.category !== "string" ||
+      typeof asset.favorite !== "boolean" ||
+      typeof asset.createdAt !== "string" ||
+      typeof asset.path !== "string"
+    ) {
+      throw new Error(
+        "The backup contains invalid audio asset metadata."
+      );
+    }
+
+    if (
+      asset.size > MAX_SINGLE_ASSET_BYTES ||
+      !/^assets\/\d{6}\.bin$/.test(asset.path)
+    ) {
+      throw new Error(
+        "The backup contains an unsupported audio file entry."
+      );
+    }
+
+    if (
+      assetIds.has(asset.id) ||
+      assetPaths.has(asset.path)
+    ) {
+      throw new Error(
+        "The backup contains duplicate audio asset identifiers."
+      );
+    }
+
+    assetIds.add(asset.id);
+    assetPaths.add(asset.path);
+  }
+
+  for (const entry of value.localStorage) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.key !== "string" ||
+      !entry.key.startsWith("studio-") ||
+      typeof entry.value !== "string"
+    ) {
+      throw new Error(
+        "The backup contains invalid project storage data."
+      );
+    }
+  }
+
+  if (value.localStorage.length > 10_000) {
+    throw new Error(
+      "The backup contains too many project storage entries."
+    );
+  }
+
+  for (const mapping of value.drumMappings) {
+    if (
+      !isRecord(mapping) ||
+      typeof mapping.id !== "string" ||
+      typeof mapping.assetId !== "string" ||
+      typeof mapping.name !== "string" ||
+      !["kick", "snare", "hat"].includes(
+        String(mapping.lane)
+      ) ||
+      typeof mapping.velocityMin !== "number" ||
+      typeof mapping.velocityMax !== "number" ||
+      typeof mapping.createdAt !== "string"
+    ) {
+      throw new Error(
+        "The backup contains an invalid Beat Lab mapping."
+      );
+    }
+  }
+
+  for (const mapping of value.pianoMappings) {
+    if (
+      !isRecord(mapping) ||
+      typeof mapping.id !== "string" ||
+      typeof mapping.assetId !== "string" ||
+      typeof mapping.name !== "string" ||
+      typeof mapping.rootMidi !== "number" ||
+      typeof mapping.velocityMin !== "number" ||
+      typeof mapping.velocityMax !== "number" ||
+      typeof mapping.createdAt !== "string"
+    ) {
+      throw new Error(
+        "The backup contains an invalid Piano Sampler mapping."
+      );
+    }
+  }
+}
+
+/* =========================================================
+   BYTE HELPERS
+========================================================= */
+
+function concatenateChunks(
+  chunks: Uint8Array[],
+  totalBytes: number
+): Uint8Array {
+  const result = new Uint8Array(totalBytes);
+
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return result;
+}
+
+/* =========================================================
+   READ AND RESTORE AUDIO ASSETS FROM ZIP
+========================================================= */
+
+async function readBackupAndRegisterAssets(
+  archive: File,
+  onProgress?: (
+    progress: StudioBackupProgress
+  ) => void
+): Promise<{
+  manifest: StudioBackupManifest;
+  assetIdMap: Map<string, string>;
+  registered: number;
+  created: number;
+  reused: number;
+}> {
+  if (archive.size === 0) {
+    throw new Error(
+      "The selected backup file is empty."
+    );
+  }
+
+  if (archive.size > MAX_BACKUP_ARCHIVE_BYTES) {
+    throw new Error(
+      "The selected backup archive is larger than Studio's supported backup limit."
+    );
+  }
+
+  /*
+   * Use an object reference instead of assigning to a local
+   * variable from the ZIP callback. TypeScript can track this
+   * mutable value after the ZIP stream has completed.
+   */
+  const manifestRef: ManifestReference = {
+    current: null
+  };
+
+  let streamFailure: Error | null = null;
+
+  let totalAudioBytes = 0;
+  let archiveEntryCount = 0;
+
+  let registered = 0;
+  let created = 0;
+  let reused = 0;
+
+  const assetIdMap = new Map<string, string>();
+
+  const seenPaths = new Set<string>();
+
+  let registrationQueue: Promise<void> =
+    Promise.resolve();
+
+  let assetsByPath = new Map<string, BackupAsset>();
+
+  const unzipper = new Unzip((entry) => {
+    archiveEntryCount++;
+
+    if (archiveEntryCount > MAX_ARCHIVE_ENTRIES) {
+      streamFailure = new Error(
+        "The backup contains too many ZIP entries."
+      );
+
+      return;
+    }
+
+    /* -------------------------
+       MANIFEST
+    ------------------------- */
+
+    if (entry.name === MANIFEST_PATH) {
+      if (manifestRef.current) {
+        streamFailure = new Error(
+          "The backup contains more than one manifest."
+        );
+
+        return;
+      }
+
+      const chunks: Uint8Array[] = [];
+
+      let manifestSize = 0;
+
+      entry.ondata = (
+        error,
+        data,
+        final
+      ) => {
+        if (error) {
+          streamFailure = toError(error);
+          return;
+        }
+
+        if (data) {
+          manifestSize += data.byteLength;
+
+          if (manifestSize > MAX_MANIFEST_BYTES) {
+            streamFailure = new Error(
+              "The backup manifest exceeds the supported size."
+            );
+
+            return;
+          }
+
+          chunks.push(data);
+        }
+
+        if (final && !streamFailure) {
+          try {
+            const bytes = concatenateChunks(
+              chunks,
+              manifestSize
+            );
+
+            const parsed = JSON.parse(
+              strFromU8(bytes)
+            ) as unknown;
+
+            validateManifest(parsed);
+
+            manifestRef.current = parsed;
+
+            assetsByPath = new Map(
+              parsed.assets.map((asset) => [
+                asset.path,
+                asset
+              ])
+            );
+          } catch (error) {
+            streamFailure = new Error(
+              `Invalid Studio backup manifest: ${toError(error).message}`
+            );
+          }
+        }
+      };
+
+      entry.start();
+
+      return;
+    }
+
+    /* -------------------------
+       AUDIO ASSETS
+    ------------------------- */
+
+    if (!entry.name.startsWith("assets/")) {
+      return;
+    }
+
+    const manifest = manifestRef.current;
+
+    if (!manifest) {
+      streamFailure = new Error(
+        "The backup manifest must appear before the audio files."
+      );
+
+      return;
+    }
+
+    const metadata = assetsByPath.get(entry.name);
+
+    if (!metadata) {
+      streamFailure = new Error(
+        `The backup contains an unregistered audio file: ${entry.name}`
+      );
+
+      return;
+    }
+
+    if (seenPaths.has(entry.name)) {
+      streamFailure = new Error(
+        `The backup contains a duplicate audio entry: ${entry.name}`
+      );
+
+      return;
+    }
+
+    seenPaths.add(entry.name);
+
+    if (
+      typeof entry.originalSize === "number" &&
+      entry.originalSize !== metadata.size
+    ) {
+      streamFailure = new Error(
+        `The audio entry "${metadata.name}" has an invalid declared size.`
+      );
+
+      return;
+    }
+
+    const chunks: Uint8Array[] = [];
+
+    let currentAssetBytes = 0;
+
+    entry.ondata = (
+      error,
+      data,
+      final
+    ) => {
+      if (error) {
+        streamFailure = toError(error);
+        return;
+      }
+
+      if (data) {
+        currentAssetBytes += data.byteLength;
+        totalAudioBytes += data.byteLength;
+
+        if (
+          currentAssetBytes > metadata.size ||
+          currentAssetBytes > MAX_SINGLE_ASSET_BYTES ||
+          totalAudioBytes > MAX_BACKUP_AUDIO_BYTES
+        ) {
+          streamFailure = new Error(
+            "The backup exceeds the supported audio data size."
+          );
+
+          return;
+        }
+
+        chunks.push(data);
+      }
+
+      if (final && !streamFailure) {
+        if (currentAssetBytes !== metadata.size) {
+          streamFailure = new Error(
+            `Audio file "${metadata.name}" has an unexpected size.`
+          );
+
+          return;
+        }
+
+        const blob = new Blob(
+          chunks as BlobPart[],
+          {
+            type: metadata.type || "audio/unknown"
+          }
+        );
+
+        registrationQueue =
+          registrationQueue.then(async () => {
+            if (streamFailure) {
+              throw streamFailure;
+            }
+
+            const result = await registerStudioAudioAsset(
+              blob,
+              {
+                name: metadata.name,
+                mimeType: metadata.type,
+                category: metadata.category,
+                createdAt: metadata.createdAt
+              }
+            );
+
+            assetIdMap.set(
+              metadata.id,
+              result.assetId
+            );
+
+            registered++;
+
+            if (result.created) {
+              created++;
+            } else {
+              reused++;
+            }
+
+            const completedManifest =
+              manifestRef.current;
+
+            reportProgress(onProgress, {
+              phase: "restore",
+              message: `Restoring audio: ${metadata.name}`,
+              current: registered,
+              total:
+                completedManifest?.assets.length || 0,
+              percent: clampPercent(
+                registered,
+                completedManifest?.assets.length || 0
+              )
+            });
+          });
+      }
+    };
+
+    entry.start();
+  });
+
+  unzipper.register(UnzipInflate);
+
+  if (typeof archive.stream !== "function") {
+    throw new Error(
+      "This browser does not support streaming ZIP restore. Use a current version of Chrome or Edge."
+    );
+  }
+
+  const reader = archive.stream().getReader();
+
+  try {
+    while (true) {
+      const result = await reader.read();
+
+      const chunk =
+        result.value || new Uint8Array(0);
+
+      unzipper.push(chunk, result.done);
+
+      await registrationQueue;
+
+      if (streamFailure) {
+        throw streamFailure;
+      }
+
+      if (result.done) {
+        break;
+      }
+    }
+  } catch (error) {
+    throw new Error(
+      `Could not read the Studio backup: ${toError(error).message}. Audio files registered before the error remain in the library; retrying the same backup will deduplicate them.`
+    );
+  } finally {
+    reader.releaseLock();
+  }
+
+  await registrationQueue;
+
+  if (streamFailure) {
+    throw streamFailure;
+  }
+
+  /*
+   * Read the manifest from the mutable holder after the
+   * asynchronous ZIP processing has completed.
+   */
+  const completedManifest = manifestRef.current;
+
+  if (!completedManifest) {
+    throw new Error(
+      "The selected ZIP file is not a valid Studio backup."
+    );
+  }
+
+  if (
+    seenPaths.size !== completedManifest.assets.length
+  ) {
+    throw new Error(
+      "The backup is incomplete. One or more audio files are missing."
+    );
+  }
+
+  return {
+    manifest: completedManifest,
+    assetIdMap,
+    registered,
+    created,
+    reused
+  };
+}
+
+/* =========================================================
+   RESTORE DRUM AND PIANO MAPPINGS
+========================================================= */
+
+async function restoreInstrumentMappings(
+  drumMappings: StudioDrumSampleMapping[],
+  pianoMappings: StudioPianoSampleMapping[],
+  assetIdMap: Map<string, string>,
+  warnings: string[],
+  onProgress?: (
+    progress: StudioBackupProgress
+  ) => void
+): Promise<{
+  drums: number;
+  piano: number;
+}> {
+  let drums = 0;
+  let piano = 0;
+
+  const total =
+    drumMappings.length + pianoMappings.length;
+
+  let current = 0;
+
+  for (const mapping of drumMappings) {
+    current++;
+
+    const assetId = assetIdMap.get(mapping.assetId);
+
+    if (!assetId) {
+      warnings.push(
+        `Beat Lab mapping "${mapping.name}" was skipped because its audio asset is missing.`
+      );
+
+      continue;
+    }
+
+    if (
+      mapping.lane !== "kick" &&
+      mapping.lane !== "snare" &&
+      mapping.lane !== "hat"
+    ) {
+      warnings.push(
+        `Beat Lab mapping "${mapping.name}" has an unsupported lane.`
+      );
+
+      continue;
+    }
+
+    const blob = await getStudioAudioBlob(assetId);
+
+    if (!blob) {
+      warnings.push(
+        `Beat Lab mapping "${mapping.name}" could not find its restored audio file.`
+      );
+
+      continue;
+    }
+
+    await registerDrumSample(blob, {
+      lane: mapping.lane,
+      name: mapping.name,
+      mimeType: mapping.mimeType || blob.type,
+      velocityMin: mapping.velocityMin,
+      velocityMax: mapping.velocityMax,
+      createdAt: mapping.createdAt
+    });
+
+    drums++;
+
+    reportProgress(onProgress, {
+      phase: "restore",
+      message: `Restoring Beat Lab mapping: ${mapping.name}`,
+      current,
+      total,
+      percent: clampPercent(current, total)
+    });
+  }
+
+  for (const mapping of pianoMappings) {
+    current++;
+
+    const assetId = assetIdMap.get(mapping.assetId);
+
+    if (!assetId) {
+      warnings.push(
+        `Piano mapping "${mapping.name}" was skipped because its audio asset is missing.`
+      );
+
+      continue;
+    }
+
+    if (
+      !Number.isInteger(mapping.rootMidi) ||
+      mapping.rootMidi < 21 ||
+      mapping.rootMidi > 108
+    ) {
+      warnings.push(
+        `Piano mapping "${mapping.name}" has an invalid root note.`
+      );
+
+      continue;
+    }
+
+    const blob = await getStudioAudioBlob(assetId);
+
+    if (!blob) {
+      warnings.push(
+        `Piano mapping "${mapping.name}" could not find its restored audio file.`
+      );
+
+      continue;
+    }
+
+    await registerPianoSample(blob, {
+      name: mapping.name,
+      mimeType: mapping.mimeType || blob.type,
+      rootMidi: mapping.rootMidi,
+      velocityMin: mapping.velocityMin,
+      velocityMax: mapping.velocityMax,
+      createdAt: mapping.createdAt
+    });
+
+    piano++;
+
+    reportProgress(onProgress, {
+      phase: "restore",
+      message: `Restoring Piano Sampler mapping: ${mapping.name}`,
+      current,
+      total,
+      percent: clampPercent(current, total)
+    });
+  }
+
+  return {
+    drums,
+    piano
+  };
+}
+
+/* =========================================================
+   SAMPLE PACK DATABASE
+========================================================= */
+
+function openPackDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(
+      PACK_DATABASE_NAME,
+      PACK_DATABASE_VERSION
+    );
+
+    request.onupgradeneeded = () => {
+      const database = request.result;
+
+      if (
+        !database.objectStoreNames.contains(
+          PACK_STORE_NAME
+        )
+      ) {
+        database.createObjectStore(PACK_STORE_NAME, {
+          keyPath: "id"
+        });
+      }
+    };
+
+    request.onsuccess = () => {
+      const database = request.result;
+
+      database.onversionchange = () => {
+        database.close();
+      };
+
+      resolve(database);
+    };
+
+    request.onerror = () => {
+      reject(
+        request.error ||
+          new Error(
+            "Could not open the Sample Pack database."
+          )
+      );
+    };
+
+    request.onblocked = () => {
+      reject(
+        new Error(
+          "The Sample Pack database is blocked by another browser tab."
+        )
+      );
+    };
+  });
+}
+
+function readPackRecords(
+  database: IDBDatabase
+): Promise<PackDatabaseRecord[]> {
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(
+      PACK_STORE_NAME,
+      "readonly"
+    );
+
+    const request = transaction
+      .objectStore(PACK_STORE_NAME)
+      .getAll();
+
+    let records: PackDatabaseRecord[] = [];
+
+    request.onsuccess = () => {
+      records = request.result as PackDatabaseRecord[];
+    };
+
+    request.onerror = () => {
+      reject(
+        request.error ||
+          new Error(
+            "Could not read Sample Pack records."
+          )
+      );
+    };
+
+    transaction.oncomplete = () => resolve(records);
+
+    transaction.onerror = () => {
+      reject(
+        transaction.error ||
+          new Error(
+            "Could not read Sample Pack records."
+          )
+      );
+    };
+  });
+}
+
+function writePackRecords(
+  database: IDBDatabase,
+  records: PackDatabaseRecord[]
+): Promise<void> {
+  if (records.length === 0) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(
+      PACK_STORE_NAME,
+      "readwrite"
+    );
+
+    const store = transaction.objectStore(
+      PACK_STORE_NAME
+    );
+
+    for (const record of records) {
+      store.put(record);
+    }
+
+    transaction.oncomplete = () => resolve();
+
+    transaction.onerror = () => {
+      reject(
+        transaction.error ||
+          new Error(
+            "Could not restore Sample Pack records."
+          )
+      );
+    };
+
+    transaction.onabort = () => {
+      reject(
+        transaction.error ||
+          new Error(
+            "Restoring Sample Pack records was interrupted."
+          )
+      );
+    };
+  });
+}
+
+/* =========================================================
+   RESTORE SAMPLE PACKS
+========================================================= */
+
+async function restoreSamplePacks(
+  backupPacks: SamplePackRecord[],
+  assetIdMap: Map<string, string>,
+  warnings: string[]
+): Promise<number> {
+  if (backupPacks.length === 0) {
+    return 0;
+  }
+
+  const database = await openPackDatabase();
+
+  try {
+    const existingPacks = await readPackRecords(database);
+
+    const existingArchiveHashes = new Set(
+      existingPacks
+        .map((pack) => pack.archiveHash)
+        .filter(Boolean)
+    );
+
+    const existingIds = new Set(
+      existingPacks.map((pack) => pack.id)
+    );
+
+    const recordsToWrite: SamplePackRecord[] = [];
+
+    for (const pack of backupPacks) {
+      if (
+        !pack ||
+        typeof pack.id !== "string" ||
+        typeof pack.archiveHash !== "string" ||
+        !Array.isArray(pack.items)
+      ) {
+        warnings.push(
+          "An invalid Sample Pack record was skipped."
+        );
+
+        continue;
+      }
+
+      if (
+        existingArchiveHashes.has(pack.archiveHash)
+      ) {
+        continue;
+      }
+
+      const items: SamplePackRecord["items"] = [];
+
+      for (const item of pack.items) {
+        const restoredAssetId = assetIdMap.get(
+          item.assetId
+        );
+
+        if (!restoredAssetId) {
+          warnings.push(
+            `Sample Pack "${pack.name}" contains an item whose audio asset could not be restored.`
+          );
+
+          continue;
+        }
+
+        items.push({
+          ...item,
+          assetId: restoredAssetId
+        });
+      }
+
+      let restoredId = pack.id;
+
+      if (existingIds.has(restoredId)) {
+        restoredId = crypto.randomUUID();
+      }
+
+      const restoredPack: SamplePackRecord = {
+        ...pack,
+        id: restoredId,
+        items
+      };
+
+      recordsToWrite.push(restoredPack);
+
+      existingIds.add(restoredId);
+      existingArchiveHashes.add(pack.archiveHash);
+    }
+
+    await writePackRecords(
+      database,
+      recordsToWrite
+    );
+
+    return recordsToWrite.length;
+  } finally {
+    database.close();
+  }
+}
+
+/* =========================================================
+   REMAP ASSET REFERENCES IN PROJECT DATA
+========================================================= */
+
+const ASSET_ID_FIELDS = new Set([
+  "assetid",
+  "audioassetid",
+  "sampleassetid",
+  "sourceassetid"
+]);
+
+const ASSET_ID_ARRAY_FIELDS = new Set([
+  "assetids",
+  "audioassetids",
+  "sampleassetids"
+]);
+
+function remapAssetReferences(
+  value: unknown,
+  assetIdMap: Map<string, string>
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      remapAssetReferences(item, assetIdMap)
+    );
+  }
+
+  if (!isRecord(value)) {
+    return value;
+  }
+
+  const result: Record<string, unknown> = {};
+
+  for (const [key, child] of Object.entries(value)) {
+    const normalizedKey = key.toLowerCase();
+
+    if (
+      ASSET_ID_FIELDS.has(normalizedKey) &&
+      typeof child === "string"
+    ) {
+      result[key] =
+        assetIdMap.get(child) || child;
+
+      continue;
+    }
+
+    if (
+      ASSET_ID_ARRAY_FIELDS.has(normalizedKey) &&
+      Array.isArray(child)
+    ) {
+      result[key] = child.map((id) =>
+        typeof id === "string"
+          ? assetIdMap.get(id) || id
+          : id
+      );
+
+      continue;
+    }
+
+    result[key] = remapAssetReferences(
+      child,
+      assetIdMap
+    );
+  }
+
+  return result;
+}
+
+/* =========================================================
+   PROJECT REGISTRY VALIDATION
+========================================================= */
+
+function parseProjectRegistry(
+  raw: string | null,
+  source: string
+): Record<string, unknown>[] {
+  if (raw === null || raw === "") {
+    return [];
+  }
+
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(
+      `${source} contains invalid project registry data.`
+    );
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      `${source} project registry is not a valid array.`
+    );
+  }
+
+  const projects: Record<string, unknown>[] = [];
+
+  for (const project of parsed) {
+    if (
+      !isRecord(project) ||
+      typeof project.id !== "string" ||
+      !project.id.trim()
+    ) {
+      throw new Error(
+        `${source} contains a project without a valid ID.`
+      );
+    }
+
+    projects.push(project);
+  }
+
+  return projects;
+}
+
+/* =========================================================
+   PROJECT LOCAL STORAGE RESTORE
+========================================================= */
+
+function restoreProjectLocalStorage(
+  backupEntries: LocalStorageBackupEntry[],
+  assetIdMap: Map<string, string>
+): ProjectStorageRestoreResult {
+  if (typeof localStorage === "undefined") {
+    throw new Error(
+      "Local storage is unavailable. Project data could not be restored."
+    );
+  }
+
+  const backupRegistryEntry = backupEntries.find(
+    (entry) =>
+      entry.key === PROJECT_REGISTRY_KEY
+  );
+
+  const currentRegistryRaw = localStorage.getItem(
+    PROJECT_REGISTRY_KEY
+  );
+
+  const currentProjects = parseProjectRegistry(
+    currentRegistryRaw,
+    "Current Studio"
+  );
+
+  const backupProjects = parseProjectRegistry(
+    backupRegistryEntry?.value || null,
+    "Backup"
+  );
+
+  const mergedProjects = [...currentProjects];
+
+  const existingProjectIds = new Set(
+    currentProjects.map(
+      (project) => project.id as string
+    )
+  );
+
+  let projectsAdded = 0;
+
+  for (const project of backupProjects) {
+    const projectId = project.id as string;
+
+    if (existingProjectIds.has(projectId)) {
+      continue;
+    }
+
+    const remapped = remapAssetReferences(
+      project,
+      assetIdMap
+    ) as Record<string, unknown>;
+
+    mergedProjects.push(remapped);
+
+    existingProjectIds.add(projectId);
+    projectsAdded++;
+  }
+
+  const writes = new Map<string, string>();
+
+  for (const entry of backupEntries) {
+    if (entry.key === PROJECT_REGISTRY_KEY) {
+      continue;
+    }
+
+    if (!entry.key.startsWith("studio-")) {
+      continue;
+    }
+
+    /*
+     * Existing local values are never overwritten.
+     */
+    if (localStorage.getItem(entry.key) !== null) {
+      continue;
+    }
+
+    let restoredValue = entry.value;
+
+    try {
+      const parsed = JSON.parse(entry.value);
+
+      restoredValue = JSON.stringify(
+        remapAssetReferences(
+          parsed,
+          assetIdMap
+        )
+      );
+    } catch {
+      restoredValue = entry.value;
+    }
+
+    writes.set(
+      entry.key,
+      restoredValue
+    );
+  }
+
+  if (backupRegistryEntry) {
+    writes.set(
+      PROJECT_REGISTRY_KEY,
+      JSON.stringify(mergedProjects)
+    );
+  }
+
+  const previousValues = new Map<
+    string,
+    string | null
+  >();
+
+  const appliedKeys: string[] = [];
+
+  try {
+    for (const [key, value] of writes) {
+      previousValues.set(
+        key,
+        localStorage.getItem(key)
+      );
+
+      localStorage.setItem(key, value);
+
+      appliedKeys.push(key);
+    }
+  } catch (error) {
+    const rollbackErrors: string[] = [];
+
+    for (const key of appliedKeys.reverse()) {
+      try {
+        const previous = previousValues.get(key);
+
+        if (
+          previous === null ||
+          previous === undefined
+        ) {
+          localStorage.removeItem(key);
+        } else {
+          localStorage.setItem(key, previous);
+        }
+      } catch {
+        rollbackErrors.push(key);
+      }
+    }
+
+    if (rollbackErrors.length > 0) {
+      throw new Error(
+        `Project restore failed and some values could not be rolled back: ${rollbackErrors.join(", ")}. ${toError(error).message}`
+      );
+    }
+
+    throw new Error(
+      `Project data restore failed. Existing data was preserved. ${toError(error).message}`
+    );
+  }
+
+  return {
+    projectsAdded,
+    projectDataKeysAdded: writes.size
+  };
+}
+
+/* =========================================================
+   RESTORE BACKUP — PUBLIC API
+========================================================= */
+
+export async function restoreStudioBackup(
+  archive: File,
+  onProgress?: (
+    progress: StudioBackupProgress
+  ) => void
+): Promise<StudioBackupRestoreResult> {
+  if (
+    !archive.name.toLowerCase().endsWith(".zip") &&
+    archive.type !== "application/zip"
+  ) {
+    throw new Error(
+      "Choose a Studio backup ZIP archive."
+    );
+  }
+
+  reportProgress(onProgress, {
+    phase: "restore",
+    message: "Checking Studio backup...",
+    current: 0,
+    total: 1,
+    percent: 0
+  });
+
+  await initializeStudioLibrary();
+
+  const restored = await readBackupAndRegisterAssets(
+    archive,
+    onProgress
+  );
+
+  const warnings: string[] = [];
+
+  reportProgress(onProgress, {
+    phase: "restore",
+    message: "Restoring instrument mappings...",
+    current: 0,
+    total:
+      restored.manifest.drumMappings.length +
+      restored.manifest.pianoMappings.length,
+    percent: 0
+  });
+
+  const mappings = await restoreInstrumentMappings(
+    restored.manifest.drumMappings,
+    restored.manifest.pianoMappings,
+    restored.assetIdMap,
+    warnings,
+    onProgress
+  );
+
+  reportProgress(onProgress, {
+    phase: "restore",
+    message: "Restoring Sample Packs...",
+    current: 0,
+    total: restored.manifest.samplePacks.length,
+    percent: 0
+  });
+
+  const samplePacks = await restoreSamplePacks(
+    restored.manifest.samplePacks,
+    restored.assetIdMap,
+    warnings
+  );
+
+  reportProgress(onProgress, {
+    phase: "restore",
+    message: "Restoring projects and settings...",
+    current: 0,
+    total: restored.manifest.localStorage.length,
+    percent: 0
+  });
+
+  const projectStorage = restoreProjectLocalStorage(
+    restored.manifest.localStorage,
+    restored.assetIdMap
+  );
+
+  reportProgress(onProgress, {
+    phase: "restore",
+    message: "Studio backup restored.",
+    current: 1,
+    total: 1,
+    percent: 100
+  });
+
+  return {
+    assetsRegistered: restored.registered,
+    newAssets: restored.created,
+    reusedAssets: restored.reused,
+
+    drumMappings: mappings.drums,
+    pianoMappings: mappings.piano,
+
+    samplePacks,
+
+    projectsAdded: projectStorage.projectsAdded,
+
+    projectDataKeysAdded:
+      projectStorage.projectDataKeysAdded,
+
+    warnings
+  };
+}
