@@ -104,6 +104,7 @@ type Arrangement = {
   tracks: Track[];
   clips: ArrangementClip[];
   selectedTrackId: string;
+  timelineBars: number;
 };
 
 type PlaybackState = "stopped" | "playing" | "paused";
@@ -119,9 +120,8 @@ type SnapGrid =
 type ActiveClipDrag = {
   pointerId: number;
   startX: number;
-  startY: number;
+  startScrollLeft: number;
   originalStartBar: number;
-  originalTrackId: string;
   started: boolean;
 };
 
@@ -139,7 +139,10 @@ type WaveformMap = Record<string, number[]>;
 const DB_NAME = "studio-local-library";
 const STORE_NAME = "audio-assets";
 
-const BAR_COUNT = 64;
+const INITIAL_TIMELINE_BARS = 64;
+const BARS_PER_EXTENSION = 16;
+const TIMELINE_END_PADDING = 4;
+
 const TRACK_HEADER_WIDTH = 250;
 const DEFAULT_BAR_WIDTH = 104;
 
@@ -189,6 +192,39 @@ function createId(): string {
   return crypto.randomUUID();
 }
 
+function roundTimelineBars(requiredBars: number): number {
+  const safeBars = Math.max(
+    INITIAL_TIMELINE_BARS,
+    Number.isFinite(requiredBars)
+      ? Math.ceil(requiredBars)
+      : INITIAL_TIMELINE_BARS
+  );
+
+  return (
+    Math.ceil(safeBars / BARS_PER_EXTENSION) *
+    BARS_PER_EXTENSION
+  );
+}
+
+function getExpandedTimelineBars(
+  currentBars: number,
+  startBar: number,
+  lengthBars: number
+): number {
+  const lastOccupiedBar =
+    startBar + lengthBars - 1;
+
+  const requiredBars =
+    Math.ceil(
+      lastOccupiedBar + TIMELINE_END_PADDING
+    );
+
+  return Math.max(
+    currentBars,
+    roundTimelineBars(requiredBars)
+  );
+}
+
 function snapBarPosition(
   barPosition: number,
   gridStep: number
@@ -211,14 +247,10 @@ function snapBarPosition(
 
 function clampBarPosition(
   barPosition: number,
-  minimum = 1,
-  maximum = BAR_COUNT
+  minimum = 1
 ): number {
   return Number(
-    Math.max(
-      minimum,
-      Math.min(maximum, barPosition)
-    ).toFixed(5)
+    Math.max(minimum, barPosition).toFixed(5)
   );
 }
 
@@ -299,7 +331,8 @@ function createDefaultArrangement(): Arrangement {
   return {
     tracks,
     clips: [],
-    selectedTrackId: tracks[0].id
+    selectedTrackId: tracks[0].id,
+    timelineBars: INITIAL_TIMELINE_BARS
   };
 }
 
@@ -310,7 +343,7 @@ function readArrangement(projectId: string): Arrangement {
     const saved = localStorage.getItem(storageKey);
 
     if (saved) {
-      const parsed = JSON.parse(saved) as Arrangement;
+      const parsed = JSON.parse(saved) as Partial<Arrangement>;
 
       if (
         Array.isArray(parsed.tracks) &&
@@ -353,7 +386,6 @@ function readArrangement(projectId: string): Arrangement {
               Number.isFinite(clip.startBar) &&
               Number.isFinite(clip.lengthBars) &&
               clip.startBar >= 1 &&
-              clip.startBar <= BAR_COUNT &&
               clip.lengthBars >= MIN_CLIP_LENGTH_BARS
           )
           .map((clip) => ({
@@ -367,12 +399,35 @@ function readArrangement(projectId: string): Arrangement {
           (track) => track.id === parsed.selectedTrackId
         );
 
+        const lastClipEnd = clips.reduce(
+          (maximum, clip) =>
+            Math.max(
+              maximum,
+              clip.startBar + clip.lengthBars - 1
+            ),
+          INITIAL_TIMELINE_BARS
+        );
+
+        const savedTimelineBars =
+          typeof parsed.timelineBars === "number" &&
+          Number.isFinite(parsed.timelineBars)
+            ? parsed.timelineBars
+            : INITIAL_TIMELINE_BARS;
+
+        const timelineBars = Math.max(
+          roundTimelineBars(savedTimelineBars),
+          roundTimelineBars(
+            lastClipEnd + TIMELINE_END_PADDING
+          )
+        );
+
         return {
           tracks,
           clips,
           selectedTrackId: selectedExists
-            ? parsed.selectedTrackId
-            : tracks[0].id
+            ? parsed.selectedTrackId!
+            : tracks[0].id,
+          timelineBars
         };
       }
     }
@@ -610,10 +665,6 @@ export default function ProjectWorkspace({
   );
 
   const bpmCallbackRef = useRef(onBpmChange);
-
-  const activeClipDragRef = useRef<ActiveClipDrag | null>(
-    null
-  );
 
   const clipDragCleanupRef = useRef<
     (() => void) | null
@@ -855,7 +906,6 @@ export default function ProjectWorkspace({
 
       clipDragCleanupRef.current?.();
       clipDragCleanupRef.current = null;
-      activeClipDragRef.current = null;
 
       audioEngine.stopArrangement(true);
     };
@@ -1109,6 +1159,33 @@ export default function ProjectWorkspace({
   }
 
   // ------------------------------------------------
+  // TIMELINE EXTENSION
+  // ------------------------------------------------
+
+  function extendTimeline(): void {
+    setArrangement((current) => ({
+      ...current,
+      timelineBars:
+        current.timelineBars + BARS_PER_EXTENSION
+    }));
+
+    setMessage(
+      `${BARS_PER_EXTENSION} bars added to the Arrangement.`
+    );
+
+    requestAnimationFrame(() => {
+      const scroll = timelineScrollRef.current;
+
+      if (scroll) {
+        scroll.scrollTo({
+          left: scroll.scrollWidth,
+          behavior: "smooth"
+        });
+      }
+    });
+  }
+
+  // ------------------------------------------------
   // TRACK SELECTION
   // ------------------------------------------------
 
@@ -1209,6 +1286,7 @@ export default function ProjectWorkspace({
       );
 
       return {
+        ...current,
         tracks,
         clips: current.clips.filter(
           (clip) => clip.trackId !== trackId
@@ -1247,9 +1325,7 @@ export default function ProjectWorkspace({
     );
 
     const startBar = clampBarPosition(
-      snappedPlayhead,
-      1,
-      BAR_COUNT - length + 1
+      snappedPlayhead
     );
 
     const session = readProjectAudioSession(
@@ -1276,7 +1352,12 @@ export default function ProjectWorkspace({
 
     setArrangement((current) => ({
       ...current,
-      clips: [...current.clips, clip]
+      clips: [...current.clips, clip],
+      timelineBars: getExpandedTimelineBars(
+        current.timelineBars,
+        clip.startBar,
+        clip.lengthBars
+      )
     }));
 
     setSelectedClipId(clip.id);
@@ -1300,11 +1381,7 @@ export default function ProjectWorkspace({
       trackId,
       assetId: asset.id,
       name: asset.name,
-      startBar: clampBarPosition(
-        startBar,
-        1,
-        BAR_COUNT
-      ),
+      startBar: clampBarPosition(startBar),
       lengthBars: 1
     };
 
@@ -1315,7 +1392,12 @@ export default function ProjectWorkspace({
     setArrangement((current) => ({
       ...current,
       clips: [...current.clips, clip],
-      selectedTrackId: trackId
+      selectedTrackId: trackId,
+      timelineBars: getExpandedTimelineBars(
+        current.timelineBars,
+        clip.startBar,
+        clip.lengthBars
+      )
     }));
 
     setSelectedClipId(clip.id);
@@ -1362,15 +1444,14 @@ export default function ProjectWorkspace({
       stopPlayback();
     }
 
-    const nextBar = Math.min(
-      BAR_COUNT - clip.lengthBars + 1,
-      clip.startBar + clip.lengthBars
+    const nextBar = Number(
+      (clip.startBar + clip.lengthBars).toFixed(5)
     );
 
     const duplicate: ArrangementClip = {
       ...clip,
       id: createId(),
-      startBar: Number(nextBar.toFixed(5)),
+      startBar: nextBar,
       pattern: clip.pattern
         ? clonePattern(clip.pattern)
         : undefined
@@ -1378,7 +1459,12 @@ export default function ProjectWorkspace({
 
     setArrangement((current) => ({
       ...current,
-      clips: [...current.clips, duplicate]
+      clips: [...current.clips, duplicate],
+      timelineBars: getExpandedTimelineBars(
+        current.timelineBars,
+        duplicate.startBar,
+        duplicate.lengthBars
+      )
     }));
 
     setSelectedClipId(duplicate.id);
@@ -1405,9 +1491,6 @@ export default function ProjectWorkspace({
     const originalEndBar =
       clip.startBar + clip.lengthBars;
 
-    const maximumLength =
-      BAR_COUNT - clip.startBar + 1;
-
     const minimumLength = Math.max(
       MIN_CLIP_LENGTH_BARS,
       (MIN_CLIP_WIDTH_PX + 8) / barWidth
@@ -1432,10 +1515,7 @@ export default function ProjectWorkspace({
       const nextLength = Number(
         Math.max(
           minimumLength,
-          Math.min(
-            maximumLength,
-            snappedEndBar - clip.startBar
-          )
+          snappedEndBar - clip.startBar
         ).toFixed(5)
       );
 
@@ -1448,6 +1528,11 @@ export default function ProjectWorkspace({
                 lengthBars: nextLength
               }
             : item
+        ),
+        timelineBars: getExpandedTimelineBars(
+          current.timelineBars,
+          clip.startBar,
+          nextLength
         )
       }));
     }
@@ -1507,16 +1592,16 @@ export default function ProjectWorkspace({
 
     clipDragCleanupRef.current?.();
 
+    const scrollAtStart =
+      timelineScrollRef.current?.scrollLeft ?? 0;
+
     const drag: ActiveClipDrag = {
       pointerId: event.pointerId,
       startX: event.clientX,
-      startY: event.clientY,
+      startScrollLeft: scrollAtStart,
       originalStartBar: clip.startBar,
-      originalTrackId: clip.trackId,
       started: false
     };
-
-    activeClipDragRef.current = drag;
 
     setSelectedClipId(clip.id);
 
@@ -1553,15 +1638,55 @@ export default function ProjectWorkspace({
         return;
       }
 
-      const deltaX =
-        moveEvent.clientX - drag.startX;
+      const scroll = timelineScrollRef.current;
 
-      const deltaY =
-        moveEvent.clientY - drag.startY;
+      if (!scroll) {
+        return;
+      }
+
+      const scrollRect = scroll.getBoundingClientRect();
+
+      // HORIZONTAL AUTO-SCROLL
+
+      const rightEdgeDistance =
+        scrollRect.right - moveEvent.clientX;
+
+      const leftEdgeDistance =
+        moveEvent.clientX - scrollRect.left;
+
+      if (
+        rightEdgeDistance < 58 &&
+        scroll.scrollLeft + scroll.clientWidth <
+          scroll.scrollWidth - 2
+      ) {
+        const scrollSpeed = Math.max(
+          5,
+          (58 - rightEdgeDistance) * 0.28
+        );
+
+        scroll.scrollLeft += scrollSpeed;
+      } else if (
+        leftEdgeDistance < 58 &&
+        scroll.scrollLeft > 0
+      ) {
+        const scrollSpeed = Math.max(
+          5,
+          (58 - leftEdgeDistance) * 0.28
+        );
+
+        scroll.scrollLeft -= scrollSpeed;
+      }
+
+      const totalDeltaX =
+        moveEvent.clientX -
+        drag.startX +
+        scroll.scrollLeft -
+        drag.startScrollLeft;
 
       if (
         !drag.started &&
-        Math.hypot(deltaX, deltaY) < 4
+        Math.abs(totalDeltaX) < 4 &&
+        Math.abs(moveEvent.clientY - event.clientY) < 4
       ) {
         return;
       }
@@ -1578,7 +1703,7 @@ export default function ProjectWorkspace({
 
       const rawStartBar =
         drag.originalStartBar +
-        deltaX / barWidth;
+        totalDeltaX / barWidth;
 
       const snappedStartBar = snapBarPosition(
         rawStartBar,
@@ -1586,9 +1711,7 @@ export default function ProjectWorkspace({
       );
 
       const nextStartBar = clampBarPosition(
-        snappedStartBar,
-        1,
-        BAR_COUNT - clip.lengthBars + 1
+        snappedStartBar
       );
 
       const pointedElement = document.elementFromPoint(
@@ -1623,12 +1746,20 @@ export default function ProjectWorkspace({
             ? hoveredTrackId
             : currentClip.trackId;
 
+        const nextTimelineBars =
+          getExpandedTimelineBars(
+            current.timelineBars,
+            nextStartBar,
+            currentClip.lengthBars
+          );
+
         const unchanged =
           Math.abs(
             currentClip.startBar - nextStartBar
           ) < 0.00001 &&
           currentClip.trackId === nextTrackId &&
-          current.selectedTrackId === nextTrackId;
+          current.selectedTrackId === nextTrackId &&
+          current.timelineBars === nextTimelineBars;
 
         if (unchanged) {
           return current;
@@ -1637,6 +1768,7 @@ export default function ProjectWorkspace({
         return {
           ...current,
           selectedTrackId: nextTrackId,
+          timelineBars: nextTimelineBars,
           clips: current.clips.map((item) =>
             item.id === clip.id
               ? {
@@ -1656,8 +1788,6 @@ export default function ProjectWorkspace({
       }
 
       cleanup();
-
-      activeClipDragRef.current = null;
       setDraggingClipId(null);
 
       if (drag.started) {
@@ -1685,18 +1815,15 @@ export default function ProjectWorkspace({
     const position =
       event.clientX - rectangle.left;
 
-    const rawBar = 1 + position / barWidth;
+    const rawBar =
+      1 + position / barWidth;
 
     const snappedBar = snapBarPosition(
       rawBar,
       snapGridStep
     );
 
-    return clampBarPosition(
-      snappedBar,
-      1,
-      BAR_COUNT
-    );
+    return clampBarPosition(snappedBar);
   }
 
   // ------------------------------------------------
@@ -1843,9 +1970,9 @@ export default function ProjectWorkspace({
             id: createId(),
             trackId: arrangement.selectedTrackId,
             startBar: Number(
-              Math.min(
-                BAR_COUNT - copied.lengthBars + 1,
-                copied.startBar + copied.lengthBars
+              (
+                copied.startBar +
+                copied.lengthBars
               ).toFixed(5)
             ),
             pattern: copied.pattern
@@ -1859,7 +1986,12 @@ export default function ProjectWorkspace({
 
           setArrangement((current) => ({
             ...current,
-            clips: [...current.clips, duplicate]
+            clips: [...current.clips, duplicate],
+            timelineBars: getExpandedTimelineBars(
+              current.timelineBars,
+              duplicate.startBar,
+              duplicate.lengthBars
+            )
           }));
 
           setSelectedClipId(duplicate.id);
@@ -2163,6 +2295,15 @@ export default function ProjectWorkspace({
               Pattern
             </button>
 
+            <button
+              className="pw-action-button"
+              onClick={extendTimeline}
+              title={`Add ${BARS_PER_EXTENSION} more bars`}
+            >
+              <Plus size={14} />
+              {BARS_PER_EXTENSION} Bars
+            </button>
+
             <div className="pw-toolbar-divider" />
 
             <button
@@ -2260,7 +2401,9 @@ export default function ProjectWorkspace({
                 </div>
 
                 <div className="pw-arrangement-heading-right">
-                  <span>{BAR_COUNT} BARS</span>
+                  <span>
+                    {arrangement.timelineBars} BARS
+                  </span>
                   <span>4/4 TIME</span>
                 </div>
               </div>
@@ -2287,7 +2430,7 @@ export default function ProjectWorkspace({
                   style={{
                     width: `${
                       TRACK_HEADER_WIDTH +
-                      BAR_COUNT * barWidth
+                      arrangement.timelineBars * barWidth
                     }px`
                   }}
                 >
@@ -2298,7 +2441,7 @@ export default function ProjectWorkspace({
                     className="pw-ruler-row"
                     style={{
                       gridTemplateColumns: `${TRACK_HEADER_WIDTH}px ${
-                        BAR_COUNT * barWidth
+                        arrangement.timelineBars * barWidth
                       }px`
                     }}
                   >
@@ -2310,11 +2453,11 @@ export default function ProjectWorkspace({
                     <div
                       className="pw-ruler-bars"
                       style={{
-                        gridTemplateColumns: `repeat(${BAR_COUNT}, ${barWidth}px)`
+                        gridTemplateColumns: `repeat(${arrangement.timelineBars}, ${barWidth}px)`
                       }}
                     >
                       {Array.from(
-                        { length: BAR_COUNT },
+                        { length: arrangement.timelineBars },
                         (_, index) => (
                           <div
                             className={`pw-bar-number ${
@@ -2348,7 +2491,7 @@ export default function ProjectWorkspace({
                         key={track.id}
                         style={{
                           gridTemplateColumns: `${TRACK_HEADER_WIDTH}px ${
-                            BAR_COUNT * barWidth
+                            arrangement.timelineBars * barWidth
                           }px`
                         }}
                       >
@@ -2491,7 +2634,7 @@ export default function ProjectWorkspace({
                           data-track-id={track.id}
                           style={{
                             width: `${
-                              BAR_COUNT * barWidth
+                              arrangement.timelineBars * barWidth
                             }px`,
                             backgroundImage: `repeating-linear-gradient(to right, transparent 0, transparent ${
                               Math.max(1, barWidth / 16 - 1)
@@ -2523,7 +2666,7 @@ export default function ProjectWorkspace({
                             className="pw-lane-grid"
                             style={{
                               width: `${
-                                BAR_COUNT * barWidth
+                                arrangement.timelineBars * barWidth
                               }px`,
                               backgroundImage: `repeating-linear-gradient(to right, transparent 0, transparent ${
                                 barWidth * 4 - 1
