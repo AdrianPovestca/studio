@@ -1,3 +1,4 @@
+
 import * as Tone from "tone";
 
 import {
@@ -168,9 +169,6 @@ class AudioEngine {
   }
 
   private async initializeInternal(): Promise<void> {
-    // Shared master output.
-    // PianoEngine uses this exact same limiter.
-
     this.limiter = getMasterLimiter();
 
     // KICK
@@ -727,7 +725,10 @@ class AudioEngine {
       if (panner) {
         const pan = Math.max(
           -100,
-          Math.min(100, Number.isFinite(track.pan) ? track.pan : 0)
+          Math.min(
+            100,
+            Number.isFinite(track.pan) ? track.pan : 0
+          )
         );
 
         panner.pan.rampTo(pan / 100, 0.02);
@@ -927,8 +928,10 @@ class AudioEngine {
 
       return (
         trackMap.has(clip.trackId) &&
+        Number.isFinite(clip.startBar) &&
+        Number.isFinite(clip.lengthBars) &&
         clip.startBar >= 1 &&
-        clip.lengthBars >= 1 &&
+        clip.lengthBars >= 1 / 16 &&
         (hasAudio || hasPattern)
       );
     });
@@ -944,6 +947,7 @@ class AudioEngine {
     const currentRunId = this.arrangementRunId;
 
     const secondsPerBar = 240 / this.bpm;
+    const secondsPerSixteenth = secondsPerBar / 16;
 
     const hasSolo = tracks.some(
       (track) => track.solo
@@ -977,11 +981,20 @@ class AudioEngine {
         : 0;
 
       const output = new Tone.Gain(initialGain);
+
       const initialPan = Math.max(
         -100,
-        Math.min(100, Number.isFinite(settings.pan) ? settings.pan : 0)
+        Math.min(
+          100,
+          Number.isFinite(settings.pan)
+            ? settings.pan
+            : 0
+        )
       );
-      const panner = new Tone.Panner(initialPan / 100);
+
+      const panner = new Tone.Panner(
+        initialPan / 100
+      );
 
       output.connect(panner);
       panner.connect(this.limiter);
@@ -990,6 +1003,7 @@ class AudioEngine {
         trackId,
         output
       );
+
       this.arrangementTrackPanners.set(
         trackId,
         panner
@@ -1009,7 +1023,7 @@ class AudioEngine {
       }
     }
 
-    let finalBar = 1;
+    let finalTimeSeconds = 0;
 
     try {
       for (const clip of playableClips) {
@@ -1026,19 +1040,29 @@ class AudioEngine {
           continue;
         }
 
+        // Positions are stored as 1-based bar values.
+        // A fractional bar is a valid position between beats.
+
         const startBar = Math.max(
           1,
-          Math.floor(clip.startBar)
+          clip.startBar
         );
 
         const lengthBars = Math.max(
-          1,
-          Math.floor(clip.lengthBars)
+          1 / 16,
+          clip.lengthBars
         );
 
-        finalBar = Math.max(
-          finalBar,
-          startBar + lengthBars
+        const startTimeSeconds =
+          (startBar - 1) * secondsPerBar;
+
+        const clipEndSeconds =
+          (startBar - 1 + lengthBars) *
+          secondsPerBar;
+
+        finalTimeSeconds = Math.max(
+          finalTimeSeconds,
+          clipEndSeconds
         );
 
         // --------------------------------------------
@@ -1061,8 +1085,11 @@ class AudioEngine {
 
             player.sync();
 
+            // Numeric transport time is expressed in seconds.
+            // This preserves fractional bar positions.
+
             player.start(
-              `${startBar - 1}:0:0`,
+              startTimeSeconds,
               0,
               duration
             );
@@ -1087,30 +1114,26 @@ class AudioEngine {
             continue;
           }
 
-          const totalSteps = lengthBars * 16;
+          // One pattern step is one sixteenth note.
+          // Only steps whose start falls inside the clip are scheduled.
+
+          const totalSteps = Math.max(
+            1,
+            Math.ceil(
+              lengthBars * 16 - 0.0000001
+            )
+          );
 
           for (
             let stepIndex = 0;
             stepIndex < totalSteps;
             stepIndex++
           ) {
-            const barOffset = Math.floor(
-              stepIndex / 16
-            );
-
             const stepInBar = stepIndex % 16;
 
-            const beat = Math.floor(
-              stepInBar / 4
-            );
-
-            const sixteenth = stepInBar % 4;
-
-            const position = [
-              startBar - 1 + barOffset,
-              beat,
-              sixteenth
-            ].join(":");
+            const positionSeconds =
+              startTimeSeconds +
+              stepIndex * secondsPerSixteenth;
 
             const eventId = this.transport.schedule(
               (time: number) => {
@@ -1128,7 +1151,7 @@ class AudioEngine {
                   voices
                 );
               },
-              position
+              positionSeconds
             );
 
             this.arrangementEventIds.push(eventId);
@@ -1163,7 +1186,7 @@ class AudioEngine {
             callback?.();
           }, time);
         },
-        `${finalBar - 1}:0:0`
+        finalTimeSeconds
       );
 
       this.arrangementEventIds.push(endEventId);

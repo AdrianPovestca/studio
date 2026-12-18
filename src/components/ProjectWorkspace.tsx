@@ -1,3 +1,4 @@
+
 import {
   useCallback,
   useEffect,
@@ -54,9 +55,11 @@ import {
 
 import AudioLab from "./AudioLab";
 import EditorDock from "./EditorDock";
+
 import "./ProjectWorkspace.css";
 import "./ProjectWorkspace.mixer.css";
 import "./ProjectWorkspace.layout.css";
+import "./ProjectWorkspace.timeline.css";
 
 type Project = {
   id: string;
@@ -105,6 +108,23 @@ type Arrangement = {
 
 type PlaybackState = "stopped" | "playing" | "paused";
 
+type SnapGrid =
+  | "1/16"
+  | "1/8"
+  | "1/4"
+  | "1/2"
+  | "1 bar"
+  | "Off";
+
+type ActiveClipDrag = {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  originalStartBar: number;
+  originalTrackId: string;
+  started: boolean;
+};
+
 type Props = {
   project: Project;
   assets: SoundAsset[];
@@ -123,8 +143,19 @@ const BAR_COUNT = 64;
 const TRACK_HEADER_WIDTH = 250;
 const DEFAULT_BAR_WIDTH = 104;
 
+const MIN_CLIP_LENGTH_BARS = 1 / 16;
+const MIN_CLIP_WIDTH_PX = 24;
+
 const ASSET_MIME = "application/x-studio-asset";
-const CLIP_MIME = "application/x-studio-clip";
+
+const SNAP_GRID_STEPS: Record<SnapGrid, number> = {
+  "1/16": 1 / 16,
+  "1/8": 1 / 8,
+  "1/4": 1 / 4,
+  "1/2": 1 / 2,
+  "1 bar": 1,
+  Off: 0
+};
 
 const TRACK_COLORS = [
   "#84999a",
@@ -156,6 +187,39 @@ const LIBRARY_CATEGORIES = [
 
 function createId(): string {
   return crypto.randomUUID();
+}
+
+function snapBarPosition(
+  barPosition: number,
+  gridStep: number
+): number {
+  if (!Number.isFinite(barPosition)) {
+    return 1;
+  }
+
+  if (gridStep <= 0) {
+    return Number(barPosition.toFixed(5));
+  }
+
+  const snapped =
+    1 +
+    Math.round((barPosition - 1) / gridStep) *
+      gridStep;
+
+  return Number(snapped.toFixed(5));
+}
+
+function clampBarPosition(
+  barPosition: number,
+  minimum = 1,
+  maximum = BAR_COUNT
+): number {
+  return Number(
+    Math.max(
+      minimum,
+      Math.min(maximum, barPosition)
+    ).toFixed(5)
+  );
 }
 
 function isDrumPattern(value: unknown): value is DrumPattern {
@@ -262,12 +326,20 @@ function readArrangement(projectId: string): Arrangement {
             muted: track.muted ?? false,
             solo: track.solo ?? false,
             volume:
-              typeof track.volume === "number" && Number.isFinite(track.volume)
-                ? Math.max(0, Math.min(100, track.volume))
+              typeof track.volume === "number" &&
+              Number.isFinite(track.volume)
+                ? Math.max(
+                    0,
+                    Math.min(100, track.volume)
+                  )
                 : 85,
             pan:
-              typeof track.pan === "number" && Number.isFinite(track.pan)
-                ? Math.max(-100, Math.min(100, track.pan))
+              typeof track.pan === "number" &&
+              Number.isFinite(track.pan)
+                ? Math.max(
+                    -100,
+                    Math.min(100, track.pan)
+                  )
                 : 0
           })
         );
@@ -281,7 +353,8 @@ function readArrangement(projectId: string): Arrangement {
               Number.isFinite(clip.startBar) &&
               Number.isFinite(clip.lengthBars) &&
               clip.startBar >= 1 &&
-              clip.lengthBars >= 1
+              clip.startBar <= BAR_COUNT &&
+              clip.lengthBars >= MIN_CLIP_LENGTH_BARS
           )
           .map((clip) => ({
             ...clip,
@@ -482,9 +555,7 @@ export default function ProjectWorkspace({
   );
 
   const [libraryOpen, setLibraryOpen] = useState(false);
-
   const [search, setSearch] = useState("");
-
   const [category, setCategory] = useState("All");
 
   const [barWidth, setBarWidth] = useState(
@@ -493,7 +564,15 @@ export default function ProjectWorkspace({
 
   const [clipLength, setClipLength] = useState("1");
 
+  const [snapGrid, setSnapGrid] = useState<SnapGrid>(
+    "1/16"
+  );
+
   const [selectedClipId, setSelectedClipId] = useState<
+    string | null
+  >(null);
+
+  const [draggingClipId, setDraggingClipId] = useState<
     string | null
   >(null);
 
@@ -509,10 +588,7 @@ export default function ProjectWorkspace({
   );
 
   const [message, setMessage] = useState("");
-
-  const [saveStatus, setSaveStatus] = useState(
-    "Saved locally"
-  );
+  const [saveStatus, setSaveStatus] = useState("Saved locally");
 
   const [waveforms, setWaveforms] = useState<WaveformMap>(
     {}
@@ -523,7 +599,6 @@ export default function ProjectWorkspace({
   // ------------------------------------------------
 
   const timelineScrollRef = useRef<HTMLDivElement>(null);
-
   const playbackRequestRef = useRef(0);
 
   const waveformBufferIdsRef = useRef<Set<string>>(
@@ -536,9 +611,19 @@ export default function ProjectWorkspace({
 
   const bpmCallbackRef = useRef(onBpmChange);
 
+  const activeClipDragRef = useRef<ActiveClipDrag | null>(
+    null
+  );
+
+  const clipDragCleanupRef = useRef<
+    (() => void) | null
+  >(null);
+
   // ------------------------------------------------
   // DERIVED DATA
   // ------------------------------------------------
+
+  const snapGridStep = SNAP_GRID_STEPS[snapGrid];
 
   const waveformKey = useMemo(
     () =>
@@ -661,8 +746,13 @@ export default function ProjectWorkspace({
       return;
     }
 
-    const next = Math.max(0, Math.min(100, Math.round(value)));
+    const next = Math.max(
+      0,
+      Math.min(100, Math.round(value))
+    );
+
     setMasterVolume(next);
+
     saveProjectMixerSettings(project.id, {
       masterVolume: next
     });
@@ -762,6 +852,11 @@ export default function ProjectWorkspace({
   useEffect(() => {
     return () => {
       playbackRequestRef.current++;
+
+      clipDragCleanupRef.current?.();
+      clipDragCleanupRef.current = null;
+      activeClipDragRef.current = null;
+
       audioEngine.stopArrangement(true);
     };
   }, []);
@@ -1146,22 +1241,22 @@ export default function ProjectWorkspace({
 
     const length = Number(clipLength);
 
-    const startBar = Math.min(
-      BAR_COUNT - length + 1,
-      Math.max(1, Math.floor(playheadBar))
+    const snappedPlayhead = snapBarPosition(
+      playheadBar,
+      snapGridStep
     );
 
-    // Read the saved Beat Lab session for this project.
+    const startBar = clampBarPosition(
+      snappedPlayhead,
+      1,
+      BAR_COUNT - length + 1
+    );
 
     const session = readProjectAudioSession(
       project.id,
       bpm,
       createInitialPattern()
     );
-
-    // Store a snapshot in this Arrangement clip.
-    // Later Beat Lab edits will not silently change
-    // a pattern that is already placed on the timeline.
 
     const pattern = clonePattern(session.pattern);
 
@@ -1205,7 +1300,11 @@ export default function ProjectWorkspace({
       trackId,
       assetId: asset.id,
       name: asset.name,
-      startBar,
+      startBar: clampBarPosition(
+        startBar,
+        1,
+        BAR_COUNT
+      ),
       lengthBars: 1
     };
 
@@ -1271,7 +1370,7 @@ export default function ProjectWorkspace({
     const duplicate: ArrangementClip = {
       ...clip,
       id: createId(),
-      startBar: nextBar,
+      startBar: Number(nextBar.toFixed(5)),
       pattern: clip.pattern
         ? clonePattern(clip.pattern)
         : undefined
@@ -1301,19 +1400,43 @@ export default function ProjectWorkspace({
       stopPlayback();
     }
 
+    const pointerId = event.pointerId;
     const startX = event.clientX;
-    const originalLength = clip.lengthBars;
+    const originalEndBar =
+      clip.startBar + clip.lengthBars;
 
-    const onMove = (moveEvent: PointerEvent) => {
-      const delta = moveEvent.clientX - startX;
-      const deltaBars = Math.round(delta / barWidth);
+    const maximumLength =
+      BAR_COUNT - clip.startBar + 1;
 
-      const nextLength = Math.max(
-        1,
-        Math.min(
-          BAR_COUNT - clip.startBar + 1,
-          originalLength + deltaBars
-        )
+    const minimumLength = Math.max(
+      MIN_CLIP_LENGTH_BARS,
+      (MIN_CLIP_WIDTH_PX + 8) / barWidth
+    );
+
+    function onMove(moveEvent: PointerEvent): void {
+      if (moveEvent.pointerId !== pointerId) {
+        return;
+      }
+
+      const deltaBars =
+        (moveEvent.clientX - startX) / barWidth;
+
+      const rawEndBar =
+        originalEndBar + deltaBars;
+
+      const snappedEndBar = snapBarPosition(
+        rawEndBar,
+        snapGridStep
+      );
+
+      const nextLength = Number(
+        Math.max(
+          minimumLength,
+          Math.min(
+            maximumLength,
+            snappedEndBar - clip.startBar
+          )
+        ).toFixed(5)
       );
 
       setArrangement((current) => ({
@@ -1327,9 +1450,9 @@ export default function ProjectWorkspace({
             : item
         )
       }));
-    };
+    }
 
-    const onUp = () => {
+    function cleanup(): void {
       window.removeEventListener(
         "pointermove",
         onMove
@@ -1339,10 +1462,214 @@ export default function ProjectWorkspace({
         "pointerup",
         onUp
       );
-    };
+
+      window.removeEventListener(
+        "pointercancel",
+        onUp
+      );
+    }
+
+    function onUp(upEvent: PointerEvent): void {
+      if (upEvent.pointerId !== pointerId) {
+        return;
+      }
+
+      cleanup();
+      setMessage("Clip length updated.");
+    }
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  // ------------------------------------------------
+  // MOVE CLIP WITH POINTER EVENTS
+  // ------------------------------------------------
+
+  function handleClipPointerDown(
+    event: ReactPointerEvent<HTMLDivElement>,
+    clip: ArrangementClip
+  ): void {
+    const target = event.target as HTMLElement;
+
+    if (
+      event.button !== 0 ||
+      target.closest(
+        "button, .pw-clip-actions, .pw-clip-resize"
+      )
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    clipDragCleanupRef.current?.();
+
+    const drag: ActiveClipDrag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originalStartBar: clip.startBar,
+      originalTrackId: clip.trackId,
+      started: false
+    };
+
+    activeClipDragRef.current = drag;
+
+    setSelectedClipId(clip.id);
+
+    setArrangement((current) => ({
+      ...current,
+      selectedTrackId: clip.trackId
+    }));
+
+    function cleanup(): void {
+      window.removeEventListener(
+        "pointermove",
+        onMove
+      );
+
+      window.removeEventListener(
+        "pointerup",
+        onUp
+      );
+
+      window.removeEventListener(
+        "pointercancel",
+        onUp
+      );
+
+      if (
+        clipDragCleanupRef.current === cleanup
+      ) {
+        clipDragCleanupRef.current = null;
+      }
+    }
+
+    function onMove(moveEvent: PointerEvent): void {
+      if (moveEvent.pointerId !== drag.pointerId) {
+        return;
+      }
+
+      const deltaX =
+        moveEvent.clientX - drag.startX;
+
+      const deltaY =
+        moveEvent.clientY - drag.startY;
+
+      if (
+        !drag.started &&
+        Math.hypot(deltaX, deltaY) < 4
+      ) {
+        return;
+      }
+
+      if (!drag.started) {
+        drag.started = true;
+
+        setDraggingClipId(clip.id);
+
+        if (playbackState !== "stopped") {
+          stopPlayback();
+        }
+      }
+
+      const rawStartBar =
+        drag.originalStartBar +
+        deltaX / barWidth;
+
+      const snappedStartBar = snapBarPosition(
+        rawStartBar,
+        snapGridStep
+      );
+
+      const nextStartBar = clampBarPosition(
+        snappedStartBar,
+        1,
+        BAR_COUNT - clip.lengthBars + 1
+      );
+
+      const pointedElement = document.elementFromPoint(
+        moveEvent.clientX,
+        moveEvent.clientY
+      );
+
+      const targetLane =
+        pointedElement instanceof Element
+          ? pointedElement.closest<HTMLElement>(
+              ".pw-track-lane"
+            )
+          : null;
+
+      const hoveredTrackId =
+        targetLane?.dataset.trackId;
+
+      setArrangement((current) => {
+        const currentClip = current.clips.find(
+          (item) => item.id === clip.id
+        );
+
+        if (!currentClip) {
+          return current;
+        }
+
+        const nextTrackId =
+          hoveredTrackId &&
+          current.tracks.some(
+            (track) => track.id === hoveredTrackId
+          )
+            ? hoveredTrackId
+            : currentClip.trackId;
+
+        const unchanged =
+          Math.abs(
+            currentClip.startBar - nextStartBar
+          ) < 0.00001 &&
+          currentClip.trackId === nextTrackId &&
+          current.selectedTrackId === nextTrackId;
+
+        if (unchanged) {
+          return current;
+        }
+
+        return {
+          ...current,
+          selectedTrackId: nextTrackId,
+          clips: current.clips.map((item) =>
+            item.id === clip.id
+              ? {
+                  ...item,
+                  startBar: nextStartBar,
+                  trackId: nextTrackId
+                }
+              : item
+          )
+        };
+      });
+    }
+
+    function onUp(upEvent: PointerEvent): void {
+      if (upEvent.pointerId !== drag.pointerId) {
+        return;
+      }
+
+      cleanup();
+
+      activeClipDragRef.current = null;
+      setDraggingClipId(null);
+
+      if (drag.started) {
+        setMessage("Clip moved.");
+      }
+    }
+
+    clipDragCleanupRef.current = cleanup;
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }
 
   // ------------------------------------------------
@@ -1355,19 +1682,25 @@ export default function ProjectWorkspace({
     const rectangle =
       event.currentTarget.getBoundingClientRect();
 
-    const position = event.clientX - rectangle.left;
+    const position =
+      event.clientX - rectangle.left;
 
-    return Math.max(
+    const rawBar = 1 + position / barWidth;
+
+    const snappedBar = snapBarPosition(
+      rawBar,
+      snapGridStep
+    );
+
+    return clampBarPosition(
+      snappedBar,
       1,
-      Math.min(
-        BAR_COUNT,
-        Math.floor(position / barWidth) + 1
-      )
+      BAR_COUNT
     );
   }
 
   // ------------------------------------------------
-  // DRAG AUDIO ASSET
+  // DRAG AUDIO ASSET FROM LIBRARY
   // ------------------------------------------------
 
   function handleAssetDragStart(
@@ -1379,28 +1712,17 @@ export default function ProjectWorkspace({
       asset.id
     );
 
+    event.dataTransfer.setData(
+      "text/plain",
+      asset.id
+    );
+
     event.dataTransfer.effectAllowed = "copy";
   }
 
   // ------------------------------------------------
-  // DRAG CLIP
+  // DROP AUDIO ASSET ON TRACK
   // ------------------------------------------------
-
-  function handleClipDragStart(
-    event: DragEvent<HTMLDivElement>,
-    clip: ArrangementClip
-  ): void {
-    event.dataTransfer.setData(
-      CLIP_MIME,
-      clip.id
-    );
-
-    event.dataTransfer.effectAllowed = "move";
-  }
-
-  // --------------------------------------------------
-  // DROP ON TRACK
-  // --------------------------------------------------
 
   function handleTrackDrop(
     event: DragEvent<HTMLDivElement>,
@@ -1408,60 +1730,34 @@ export default function ProjectWorkspace({
   ): void {
     event.preventDefault();
 
-    const startBar = getBarFromDrop(event);
+    const assetId =
+      event.dataTransfer.getData(ASSET_MIME) ||
+      event.dataTransfer.getData("text/plain");
 
-    const clipId = event.dataTransfer.getData(
-      CLIP_MIME
-    );
-
-    if (clipId) {
-      if (playbackState !== "stopped") {
-        stopPlayback();
-      }
-
-      setArrangement((current) => ({
-        ...current,
-        clips: current.clips.map((clip) =>
-          clip.id === clipId
-            ? {
-                ...clip,
-                trackId,
-                startBar: Math.min(
-                  startBar,
-                  BAR_COUNT - clip.lengthBars + 1
-                )
-              }
-            : clip
-        ),
-        selectedTrackId: trackId
-      }));
-
-      setSelectedClipId(clipId);
+    if (!assetId) {
       return;
     }
 
-    const assetId = event.dataTransfer.getData(
-      ASSET_MIME
+    const asset = assets.find(
+      (item) => item.id === assetId
     );
 
-    if (assetId) {
-      const asset = assets.find(
-        (item) => item.id === assetId
-      );
-
-      if (asset) {
-        addAssetToTrack(
-          asset,
-          trackId,
-          startBar
-        );
-      }
+    if (!asset) {
+      return;
     }
+
+    const startBar = getBarFromDrop(event);
+
+    addAssetToTrack(
+      asset,
+      trackId,
+      startBar
+    );
   }
 
-  // --------------------------------------------------
+  // ------------------------------------------------
   // CLIP PREVIEW
-  // --------------------------------------------------
+  // ------------------------------------------------
 
   function previewClip(clip: ArrangementClip): void {
     if (!clip.assetId) {
@@ -1481,9 +1777,9 @@ export default function ProjectWorkspace({
     }
   }
 
-  // --------------------------------------------------
+  // ------------------------------------------------
   // VIEW SWITCHING
-  // --------------------------------------------------
+  // ------------------------------------------------
 
   function openBeatLab(): void {
     if (playbackState !== "stopped") {
@@ -1493,9 +1789,9 @@ export default function ProjectWorkspace({
     setView("beat");
   }
 
-  // --------------------------------------------------
+  // ------------------------------------------------
   // KEYBOARD SHORTCUTS
-  // --------------------------------------------------
+  // ------------------------------------------------
 
   useEffect(() => {
     function handleKeyboard(event: KeyboardEvent): void {
@@ -1546,9 +1842,11 @@ export default function ProjectWorkspace({
             ...copied,
             id: createId(),
             trackId: arrangement.selectedTrackId,
-            startBar: Math.min(
-              BAR_COUNT - copied.lengthBars + 1,
-              copied.startBar + copied.lengthBars
+            startBar: Number(
+              Math.min(
+                BAR_COUNT - copied.lengthBars + 1,
+                copied.startBar + copied.lengthBars
+              ).toFixed(5)
             ),
             pattern: copied.pattern
               ? clonePattern(copied.pattern)
@@ -1744,6 +2042,7 @@ export default function ProjectWorkspace({
         <div className="pw-master-control">
           <span>MASTER</span>
           <Volume2 size={13} />
+
           <input
             type="range"
             min="0"
@@ -1755,11 +2054,13 @@ export default function ProjectWorkspace({
             aria-label="Master volume"
             title={`Master volume ${masterVolume}%`}
           />
+
           <strong>{masterVolume}%</strong>
         </div>
 
         <div className="pw-position-display">
           <span>POSITION</span>
+
           <strong>
             BAR{" "}
             {String(
@@ -1824,11 +2125,32 @@ export default function ProjectWorkspace({
                 onChange={(event) =>
                   setClipLength(event.target.value)
                 }
+                aria-label="Pattern clip length"
               >
                 <option value="1">1 bar</option>
                 <option value="2">2 bars</option>
                 <option value="4">4 bars</option>
                 <option value="8">8 bars</option>
+              </select>
+            </label>
+
+            <label className="pw-length-control">
+              <span>GRID</span>
+
+              <select
+                value={snapGrid}
+                onChange={(event) =>
+                  setSnapGrid(event.target.value as SnapGrid)
+                }
+                aria-label="Timeline snap grid"
+                title="Choose how clips snap when moving or resizing"
+              >
+                <option value="1/16">1/16</option>
+                <option value="1/8">1/8</option>
+                <option value="1/4">1/4</option>
+                <option value="1/2">1/2</option>
+                <option value="1 bar">1 bar</option>
+                <option value="Off">Off</option>
               </select>
             </label>
 
@@ -1913,634 +2235,658 @@ export default function ProjectWorkspace({
 
       {view === "arrange" && (
         <>
-        <div
-          className={`pw-main-layout ${
-            libraryOpen
-              ? "library-open"
-              : "library-closed"
-          }`}
-        >
-          <main className="pw-arrangement-panel">
+          <div
+            className={`pw-main-layout ${
+              libraryOpen
+                ? "library-open"
+                : "library-closed"
+            }`}
+          >
+            <main className="pw-arrangement-panel">
 
-            <div className="pw-arrangement-heading">
-              <div>
-                <span className="pw-section-label">
-                  ARRANGEMENT
-                </span>
-
-                <strong>
-                  {arrangement.tracks.length} tracks
-                  <span className="pw-heading-separator">
-                    /
+              <div className="pw-arrangement-heading">
+                <div>
+                  <span className="pw-section-label">
+                    ARRANGEMENT
                   </span>
-                  {arrangement.clips.length} clips
-                </strong>
+
+                  <strong>
+                    {arrangement.tracks.length} tracks
+                    <span className="pw-heading-separator">
+                      /
+                    </span>
+                    {arrangement.clips.length} clips
+                  </strong>
+                </div>
+
+                <div className="pw-arrangement-heading-right">
+                  <span>{BAR_COUNT} BARS</span>
+                  <span>4/4 TIME</span>
+                </div>
               </div>
 
-              <div className="pw-arrangement-heading-right">
-                <span>{BAR_COUNT} BARS</span>
-                <span>4/4 TIME</span>
-              </div>
-            </div>
+              {message && (
+                <div className="pw-message">
+                  <span>{message}</span>
 
-            {message && (
-              <div className="pw-message">
-                <span>{message}</span>
+                  <button
+                    onClick={() => setMessage("")}
+                    aria-label="Dismiss message"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
 
-                <button
-                  onClick={() => setMessage("")}
-                  aria-label="Dismiss message"
-                >
-                  <X size={14} />
-                </button>
-              </div>
-            )}
-
-            <div
-              className="pw-timeline-scroll"
-              ref={timelineScrollRef}
-            >
               <div
-                className="pw-timeline-board"
-                style={{
-                  width: `${
-                    TRACK_HEADER_WIDTH +
-                    BAR_COUNT * barWidth
-                  }px`
-                }}
+                className="pw-timeline-scroll"
+                ref={timelineScrollRef}
               >
-
-                {/* BAR RULER */}
-
                 <div
-                  className="pw-ruler-row"
+                  className="pw-timeline-board"
                   style={{
-                    gridTemplateColumns: `${TRACK_HEADER_WIDTH}px ${
+                    width: `${
+                      TRACK_HEADER_WIDTH +
                       BAR_COUNT * barWidth
                     }px`
                   }}
                 >
-                  <div className="pw-ruler-label">
-                    <SlidersHorizontal size={13} />
-                    TRACK / MIXER
-                  </div>
+
+                  {/* BAR RULER */}
 
                   <div
-                    className="pw-ruler-bars"
+                    className="pw-ruler-row"
                     style={{
-                      gridTemplateColumns: `repeat(${BAR_COUNT}, ${barWidth}px)`
+                      gridTemplateColumns: `${TRACK_HEADER_WIDTH}px ${
+                        BAR_COUNT * barWidth
+                      }px`
                     }}
                   >
-                    {Array.from(
-                      { length: BAR_COUNT },
-                      (_, index) => (
-                        <div
-                          className={`pw-bar-number ${
-                            index % 4 === 0 ? "major" : ""
-                          }`}
-                          key={index}
-                        >
-                          {index + 1}
-                        </div>
-                      )
-                    )}
-                  </div>
-                </div>
+                    <div className="pw-ruler-label">
+                      <SlidersHorizontal size={13} />
+                      TRACK / MIXER
+                    </div>
 
-                {/* TRACK ROWS */}
-
-                {arrangement.tracks.map((track) => {
-                  const trackClips =
-                    arrangement.clips.filter(
-                      (clip) =>
-                        clip.trackId === track.id
-                    );
-
-                  return (
                     <div
-                      className={`pw-track-row ${
-                        arrangement.selectedTrackId === track.id
-                          ? "selected"
-                          : ""
-                      }`}
-                      key={track.id}
+                      className="pw-ruler-bars"
                       style={{
-                        gridTemplateColumns: `${TRACK_HEADER_WIDTH}px ${
-                          BAR_COUNT * barWidth
-                        }px`
+                        gridTemplateColumns: `repeat(${BAR_COUNT}, ${barWidth}px)`
                       }}
                     >
+                      {Array.from(
+                        { length: BAR_COUNT },
+                        (_, index) => (
+                          <div
+                            className={`pw-bar-number ${
+                              index % 4 === 0 ? "major" : ""
+                            }`}
+                            key={index}
+                          >
+                            {index + 1}
+                          </div>
+                        )
+                      )}
+                    </div>
+                  </div>
 
-                      {/* TRACK MIXER */}
+                  {/* TRACK ROWS */}
 
+                  {arrangement.tracks.map((track) => {
+                    const trackClips =
+                      arrangement.clips.filter(
+                        (clip) =>
+                          clip.trackId === track.id
+                      );
+
+                    return (
                       <div
-                        className="pw-track-controls"
-                        onClick={() =>
-                          selectTrack(track.id)
-                        }
+                        className={`pw-track-row ${
+                          arrangement.selectedTrackId === track.id
+                            ? "selected"
+                            : ""
+                        }`}
+                        key={track.id}
+                        style={{
+                          gridTemplateColumns: `${TRACK_HEADER_WIDTH}px ${
+                            BAR_COUNT * barWidth
+                          }px`
+                        }}
                       >
-                        <div
-                          className="pw-track-color"
-                          style={{
-                            background: track.color
-                          }}
-                        />
 
-                        <div className="pw-track-control-content">
-                          <input
-                            value={track.name}
-                            onChange={(event) =>
-                              updateTrack(track.id, {
-                                name: event.target.value
-                              })
-                            }
-                            onClick={(event) =>
-                              event.stopPropagation()
-                            }
-                            maxLength={30}
-                            aria-label="Track name"
+                        {/* TRACK MIXER */}
+
+                        <div
+                          className="pw-track-controls"
+                          onClick={() =>
+                            selectTrack(track.id)
+                          }
+                        >
+                          <div
+                            className="pw-track-color"
+                            style={{
+                              background: track.color
+                            }}
                           />
 
-                          <div className="pw-track-mixer">
-                            <button
-                              className={`pw-mixer-button ${
-                                track.muted ? "active" : ""
-                              }`}
-                              onClick={(event) => {
-                                event.stopPropagation();
-
-                                updateTrack(track.id, {
-                                  muted: !track.muted
-                                });
-                              }}
-                              title="Mute track"
-                            >
-                              M
-                            </button>
-
-                            <button
-                              className={`pw-mixer-button ${
-                                track.solo
-                                  ? "solo-active"
-                                  : ""
-                              }`}
-                              onClick={(event) => {
-                                event.stopPropagation();
-
-                                updateTrack(track.id, {
-                                  solo: !track.solo
-                                });
-                              }}
-                              title="Solo track"
-                            >
-                              S
-                            </button>
-
-                            <Volume2 size={12} />
-
+                          <div className="pw-track-control-content">
                             <input
-                              className="pw-track-volume"
-                              type="range"
-                              min="0"
-                              max="100"
-                              value={track.volume}
+                              value={track.name}
                               onChange={(event) =>
                                 updateTrack(track.id, {
-                                  volume: Number(
-                                    event.target.value
-                                  )
+                                  name: event.target.value
                                 })
                               }
                               onClick={(event) =>
                                 event.stopPropagation()
                               }
-                              aria-label={`${track.name} volume`}
+                              maxLength={30}
+                              aria-label="Track name"
                             />
 
-                            <button
-                              className="pw-track-delete"
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                deleteTrack(track.id);
-                              }}
-                              title="Delete track"
-                              aria-label={`Delete ${track.name}`}
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </div>
+                            <div className="pw-track-mixer">
+                              <button
+                                className={`pw-mixer-button ${
+                                  track.muted ? "active" : ""
+                                }`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
 
-                          <div className="pw-track-pan-row">
-                            <span>PAN</span>
-                            <input
-                              type="range"
-                              min="-100"
-                              max="100"
-                              step="1"
-                              value={track.pan}
-                              onChange={(event) =>
-                                updateTrack(track.id, {
-                                  pan: Number(event.target.value)
-                                })
-                              }
-                              onClick={(event) =>
-                                event.stopPropagation()
-                              }
-                              aria-label={`${track.name} pan`}
-                              title={`${track.name} pan: ${track.pan}`}
-                            />
-                            <strong>
-                              {track.pan === 0
-                                ? "C"
-                                : track.pan < 0
-                                  ? `${Math.abs(track.pan)}L`
-                                  : `${track.pan}R`}
-                            </strong>
+                                  updateTrack(track.id, {
+                                    muted: !track.muted
+                                  });
+                                }}
+                                title="Mute track"
+                              >
+                                M
+                              </button>
+
+                              <button
+                                className={`pw-mixer-button ${
+                                  track.solo
+                                    ? "solo-active"
+                                    : ""
+                                }`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+
+                                  updateTrack(track.id, {
+                                    solo: !track.solo
+                                  });
+                                }}
+                                title="Solo track"
+                              >
+                                S
+                              </button>
+
+                              <Volume2 size={12} />
+
+                              <input
+                                className="pw-track-volume"
+                                type="range"
+                                min="0"
+                                max="100"
+                                value={track.volume}
+                                onChange={(event) =>
+                                  updateTrack(track.id, {
+                                    volume: Number(
+                                      event.target.value
+                                    )
+                                  })
+                                }
+                                onClick={(event) =>
+                                  event.stopPropagation()
+                                }
+                                aria-label={`${track.name} volume`}
+                              />
+
+                              <button
+                                className="pw-track-delete"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  deleteTrack(track.id);
+                                }}
+                                title="Delete track"
+                                aria-label={`Delete ${track.name}`}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+
+                            <div className="pw-track-pan-row">
+                              <span>PAN</span>
+
+                              <input
+                                type="range"
+                                min="-100"
+                                max="100"
+                                step="1"
+                                value={track.pan}
+                                onChange={(event) =>
+                                  updateTrack(track.id, {
+                                    pan: Number(event.target.value)
+                                  })
+                                }
+                                onClick={(event) =>
+                                  event.stopPropagation()
+                                }
+                                aria-label={`${track.name} pan`}
+                                title={`${track.name} pan: ${track.pan}`}
+                              />
+
+                              <strong>
+                                {track.pan === 0
+                                  ? "C"
+                                  : track.pan < 0
+                                    ? `${Math.abs(track.pan)}L`
+                                    : `${track.pan}R`}
+                              </strong>
+                            </div>
                           </div>
                         </div>
-                      </div>
 
-                      {/* TIMELINE LANE */}
+                        {/* TIMELINE LANE */}
 
-                      <div
-                        className="pw-track-lane"
-                        style={{
-                          width: `${
-                            BAR_COUNT * barWidth
-                          }px`,
-                          backgroundImage: `repeating-linear-gradient(to right, transparent 0, transparent ${
-                            barWidth - 1
-                          }px, #303a3d ${
-                            barWidth - 1
-                          }px, #303a3d ${barWidth}px)`
-                        }}
-                        onClick={() =>
-                          selectTrack(track.id)
-                        }
-                        onDragOver={(event) => {
-                          event.preventDefault();
-                          event.dataTransfer.dropEffect =
-                            "copy";
-                        }}
-                        onDrop={(event) =>
-                          handleTrackDrop(
-                            event,
-                            track.id
-                          )
-                        }
-                      >
                         <div
-                          className="pw-lane-grid"
+                          className="pw-track-lane"
+                          data-track-id={track.id}
                           style={{
                             width: `${
                               BAR_COUNT * barWidth
                             }px`,
                             backgroundImage: `repeating-linear-gradient(to right, transparent 0, transparent ${
-                              barWidth * 4 - 1
-                            }px, rgba(143, 159, 163, .24) ${
-                              barWidth * 4 - 1
-                            }px, rgba(143, 159, 163, .24) ${
-                              barWidth * 4
-                            }px)`
+                              Math.max(1, barWidth / 16 - 1)
+                            }px, rgba(143, 159, 163, .07) ${
+                              Math.max(1, barWidth / 16 - 1)
+                            }px, rgba(143, 159, 163, .07) ${
+                              barWidth / 16
+                            }px), repeating-linear-gradient(to right, transparent 0, transparent ${
+                              barWidth - 1
+                            }px, #303a3d ${
+                              barWidth - 1
+                            }px, #303a3d ${barWidth}px)`
                           }}
-                        />
-
-                        {/* CLIPS */}
-
-                        {trackClips.map((clip) => (
+                          onClick={() =>
+                            selectTrack(track.id)
+                          }
+                          onDragOver={(event) => {
+                            event.preventDefault();
+                            event.dataTransfer.dropEffect = "copy";
+                          }}
+                          onDrop={(event) =>
+                            handleTrackDrop(
+                              event,
+                              track.id
+                            )
+                          }
+                        >
                           <div
-                            className={`pw-clip ${
-                              selectedClipId === clip.id
-                                ? "selected"
-                                : ""
-                            } ${
-                              clip.assetId
-                                ? "audio-clip"
-                                : "pattern-clip"
-                            }`}
-                            key={clip.id}
-                            draggable
-                            onDragStart={(event) =>
-                              handleClipDragStart(
-                                event,
-                                clip
-                              )
-                            }
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setSelectedClipId(clip.id);
-                              selectTrack(track.id);
-                            }}
+                            className="pw-lane-grid"
                             style={{
-                              left: `${
-                                (clip.startBar - 1) *
-                                  barWidth +
-                                4
-                              }px`,
                               width: `${
-                                clip.lengthBars *
-                                  barWidth -
-                                8
+                                BAR_COUNT * barWidth
                               }px`,
-                              borderLeftColor: track.color
+                              backgroundImage: `repeating-linear-gradient(to right, transparent 0, transparent ${
+                                barWidth * 4 - 1
+                              }px, rgba(143, 159, 163, .24) ${
+                                barWidth * 4 - 1
+                              }px, rgba(143, 159, 163, .24) ${
+                                barWidth * 4
+                              }px)`
                             }}
-                            title={`${clip.name} · Bar ${clip.startBar}`}
-                          >
-                            <div className="pw-clip-title">
-                              <GripVertical size={12} />
-                              <span>{clip.name}</span>
-                            </div>
+                          />
 
-                            {clip.assetId ? (
-                              <Waveform
-                                peaks={
-                                  waveforms[clip.assetId]
+                          {/* CLIPS */}
+
+                          {trackClips.map((clip) => {
+                            const clipWidth = Math.max(
+                              MIN_CLIP_WIDTH_PX,
+                              clip.lengthBars * barWidth - 8
+                            );
+
+                            const compact =
+                              clipWidth < 96;
+
+                            return (
+                              <div
+                                className={`pw-clip ${
+                                  selectedClipId === clip.id
+                                    ? "selected"
+                                    : ""
+                                } ${
+                                  clip.assetId
+                                    ? "audio-clip"
+                                    : "pattern-clip"
+                                } ${
+                                  compact ? "compact" : ""
+                                } ${
+                                  draggingClipId === clip.id
+                                    ? "dragging"
+                                    : ""
+                                }`}
+                                key={clip.id}
+                                onPointerDown={(event) =>
+                                  handleClipPointerDown(
+                                    event,
+                                    clip
+                                  )
                                 }
-                              />
-                            ) : (
-                              <div className="pw-pattern-preview">
-                                <AudioWaveform size={24} />
-                                {clip.pattern
-                                  ? "DRUM PATTERN"
-                                  : "EMPTY PATTERN"}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setSelectedClipId(clip.id);
+                                  selectTrack(track.id);
+                                }}
+                                style={{
+                                  left: `${
+                                    (clip.startBar - 1) *
+                                      barWidth +
+                                    4
+                                  }px`,
+                                  width: `${clipWidth}px`,
+                                  minWidth: `${MIN_CLIP_WIDTH_PX}px`,
+                                  borderLeftColor: track.color,
+                                  zIndex:
+                                    draggingClipId === clip.id
+                                      ? 20
+                                      : 2
+                                }}
+                                title={`${clip.name} · Bar ${clip.startBar.toFixed(3)}`}
+                              >
+                                <div className="pw-clip-title">
+                                  <GripVertical size={12} />
+                                  <span>{clip.name}</span>
+                                </div>
+
+                                {clip.assetId ? (
+                                  <Waveform
+                                    peaks={
+                                      waveforms[clip.assetId]
+                                    }
+                                  />
+                                ) : (
+                                  <div className="pw-pattern-preview">
+                                    <AudioWaveform size={24} />
+                                    {clip.pattern
+                                      ? "DRUM PATTERN"
+                                      : "EMPTY PATTERN"}
+                                  </div>
+                                )}
+
+                                <div className="pw-clip-actions">
+                                  <button
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      previewClip(clip);
+                                    }}
+                                    title="Preview clip"
+                                    aria-label="Preview clip"
+                                  >
+                                    <Play size={11} />
+                                  </button>
+
+                                  <button
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      duplicateClip(clip.id);
+                                    }}
+                                    title="Duplicate clip"
+                                    aria-label="Duplicate clip"
+                                  >
+                                    <Copy size={11} />
+                                  </button>
+
+                                  <button
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      deleteClip(clip.id);
+                                    }}
+                                    title="Delete clip"
+                                    aria-label="Delete clip"
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </div>
+
+                                <div
+                                  className="pw-clip-resize"
+                                  onPointerDown={(event) =>
+                                    handleResizeStart(
+                                      event,
+                                      clip
+                                    )
+                                  }
+                                  title="Drag to resize clip"
+                                />
                               </div>
-                            )}
-
-                            <div className="pw-clip-actions">
-                              <button
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  previewClip(clip);
-                                }}
-                                title="Preview clip"
-                                aria-label="Preview clip"
-                              >
-                                <Play size={11} />
-                              </button>
-
-                              <button
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  duplicateClip(clip.id);
-                                }}
-                                title="Duplicate clip"
-                                aria-label="Duplicate clip"
-                              >
-                                <Copy size={11} />
-                              </button>
-
-                              <button
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  deleteClip(clip.id);
-                                }}
-                                title="Delete clip"
-                                aria-label="Delete clip"
-                              >
-                                <X size={12} />
-                              </button>
-                            </div>
-
-                            <div
-                              className="pw-clip-resize"
-                              onPointerDown={(event) =>
-                                handleResizeStart(
-                                  event,
-                                  clip
-                                )
-                              }
-                              title="Drag to resize clip"
-                            />
-                          </div>
-                        ))}
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
 
-                {/* PLAYHEAD */}
+                  {/* PLAYHEAD */}
 
-                <div
-                  className="pw-playhead"
-                  style={{
-                    left: `${
-                      TRACK_HEADER_WIDTH +
-                      (playheadBar - 1) * barWidth
-                    }px`
-                  }}
-                >
-                  <div className="pw-playhead-head" />
+                  <div
+                    className="pw-playhead"
+                    style={{
+                      left: `${
+                        TRACK_HEADER_WIDTH +
+                        (playheadBar - 1) * barWidth
+                      }px`
+                    }}
+                  >
+                    <div className="pw-playhead-head" />
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="pw-arrangement-footer">
-              <span>Space: Play / Pause</span>
-              <span>Ctrl / Cmd + D: Duplicate</span>
-              <span>
-                Drag samples to add · Drag clips to move · Drag edge to resize
-              </span>
-            </div>
-          </main>
-
-          {/* SOUND LIBRARY */}
-
-          {libraryOpen && (
-            <aside className="pw-sound-browser">
-              <div className="pw-sound-browser-heading">
-                <div className="pw-sound-browser-icon">
-                  <Library size={18} />
-                </div>
-
-                <div>
-                  <strong>Sound Library</strong>
-                  <span>
-                    {assets.length} imported sounds
-                  </span>
-                </div>
-
-                <button
-                  className="pw-library-close"
-                  onClick={() =>
-                    setLibraryOpen(false)
-                  }
-                  title="Close library"
-                  aria-label="Close library"
-                >
-                  <X size={16} />
-                </button>
+              <div className="pw-arrangement-footer">
+                <span>Space: Play / Pause</span>
+                <span>Ctrl / Cmd + D: Duplicate</span>
+                <span>
+                  Drag clips to move · Resize the right edge · Grid {snapGrid}
+                </span>
               </div>
+            </main>
 
-              <div className="pw-sound-search">
-                <Search size={15} />
+            {/* SOUND LIBRARY */}
 
-                <input
-                  value={search}
-                  onChange={(event) =>
-                    setSearch(event.target.value)
-                  }
-                  placeholder="Search sounds..."
-                />
-              </div>
+            {libraryOpen && (
+              <aside className="pw-sound-browser">
+                <div className="pw-sound-browser-heading">
+                  <div className="pw-sound-browser-icon">
+                    <Library size={18} />
+                  </div>
 
-              <div className="pw-sound-filter">
-                <select
-                  value={category}
-                  onChange={(event) =>
-                    setCategory(event.target.value)
-                  }
-                  aria-label="Filter sound category"
-                >
-                  {LIBRARY_CATEGORIES.map((item) => (
-                    <option
-                      key={item}
-                      value={item}
-                    >
-                      {item === "All"
-                        ? "All categories"
-                        : item}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="pw-sound-list">
-                {filteredAssets.length > 0 ? (
-                  filteredAssets.map((asset) => (
-                    <div
-                      className="pw-sound-item"
-                      key={asset.id}
-                      draggable
-                      onDragStart={(event) =>
-                        handleAssetDragStart(
-                          event,
-                          asset
-                        )
-                      }
-                    >
-                      <div className="pw-sound-drag">
-                        <GripVertical size={15} />
-                      </div>
-
-                      <div className="pw-sound-file-icon">
-                        <FileAudio size={16} />
-                      </div>
-
-                      <div className="pw-sound-info">
-                        <strong title={asset.name}>
-                          {asset.name}
-                        </strong>
-
-                        <span>
-                          {asset.category} ·{" "}
-                          {formatSize(asset.size)}
-                        </span>
-                      </div>
-
-                      <button
-                        className="pw-sound-preview"
-                        onClick={() =>
-                          void onPreviewAsset(asset)
-                        }
-                        title="Preview sound"
-                        aria-label={`Preview ${asset.name}`}
-                      >
-                        <Play size={13} />
-                      </button>
-                    </div>
-                  ))
-                ) : (
-                  <div className="pw-sound-empty">
-                    <FileAudio size={28} />
-
-                    <strong>
-                      {search || category !== "All"
-                        ? "No matching sounds"
-                        : "Your library is empty"}
-                    </strong>
-
+                  <div>
+                    <strong>Sound Library</strong>
                     <span>
-                      Import audio files to start building your arrangement.
+                      {assets.length} imported sounds
                     </span>
                   </div>
-                )}
-              </div>
 
-              <div className="pw-sound-browser-footer">
-                <span>
-                  Drag any sound directly onto a track.
-                </span>
+                  <button
+                    className="pw-library-close"
+                    onClick={() =>
+                      setLibraryOpen(false)
+                    }
+                    title="Close library"
+                    aria-label="Close library"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
 
-                <button
-                  className="pw-import-button"
-                  onClick={onOpenLibrary}
-                >
-                  <Plus size={15} />
-                  Import sounds
-                </button>
-              </div>
+                <div className="pw-sound-search">
+                  <Search size={15} />
+
+                  <input
+                    value={search}
+                    onChange={(event) =>
+                      setSearch(event.target.value)
+                    }
+                    placeholder="Search sounds..."
+                  />
+                </div>
+
+                <div className="pw-sound-filter">
+                  <select
+                    value={category}
+                    onChange={(event) =>
+                      setCategory(event.target.value)
+                    }
+                    aria-label="Filter sound category"
+                  >
+                    {LIBRARY_CATEGORIES.map((item) => (
+                      <option
+                        key={item}
+                        value={item}
+                      >
+                        {item === "All"
+                          ? "All categories"
+                          : item}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="pw-sound-list">
+                  {filteredAssets.length > 0 ? (
+                    filteredAssets.map((asset) => (
+                      <div
+                        className="pw-sound-item"
+                        key={asset.id}
+                        draggable
+                        onDragStart={(event) =>
+                          handleAssetDragStart(
+                            event,
+                            asset
+                          )
+                        }
+                      >
+                        <div className="pw-sound-drag">
+                          <GripVertical size={15} />
+                        </div>
+
+                        <div className="pw-sound-file-icon">
+                          <FileAudio size={16} />
+                        </div>
+
+                        <div className="pw-sound-info">
+                          <strong title={asset.name}>
+                            {asset.name}
+                          </strong>
+
+                          <span>
+                            {asset.category} ·{" "}
+                            {formatSize(asset.size)}
+                          </span>
+                        </div>
+
+                        <button
+                          className="pw-sound-preview"
+                          onClick={() =>
+                            void onPreviewAsset(asset)
+                          }
+                          title="Preview sound"
+                          aria-label={`Preview ${asset.name}`}
+                        >
+                          <Play size={13} />
+                        </button>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="pw-sound-empty">
+                      <FileAudio size={28} />
+
+                      <strong>
+                        {search || category !== "All"
+                          ? "No matching sounds"
+                          : "Your library is empty"}
+                      </strong>
+
+                      <span>
+                        Import audio files to start building your arrangement.
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="pw-sound-browser-footer">
+                  <span>
+                    Drag any sound directly onto a track.
+                  </span>
+
+                  <button
+                    className="pw-import-button"
+                    onClick={onOpenLibrary}
+                  >
+                    <Plus size={15} />
+                    Import sounds
+                  </button>
+                </div>
+              </aside>
+            )}
+
+            {/* ACTIVITY BAR */}
+
+            <aside className="pw-activity-bar">
+              <button
+                className={`pw-activity-button ${
+                  libraryOpen ? "active" : ""
+                }`}
+                onClick={() =>
+                  setLibraryOpen((current) => !current)
+                }
+                title={
+                  libraryOpen
+                    ? "Close Sound Library"
+                    : "Open Sound Library"
+                }
+                aria-label={
+                  libraryOpen
+                    ? "Close Sound Library"
+                    : "Open Sound Library"
+                }
+                aria-pressed={libraryOpen}
+              >
+                <Library size={19} />
+              </button>
+
+              <div className="pw-activity-spacer" />
+
+              <button
+                className="pw-activity-button"
+                onClick={openBeatLab}
+                title="Open Beat Lab"
+                aria-label="Open Beat Lab"
+              >
+                <Music2 size={19} />
+              </button>
+
+              <button
+                className="pw-activity-button"
+                onClick={() =>
+                  setLibraryOpen(true)
+                }
+                title="Browse sounds"
+                aria-label="Browse sounds"
+              >
+                <Headphones size={19} />
+              </button>
             </aside>
-          )}
+          </div>
 
-          {/* ACTIVITY BAR */}
-
-          <aside className="pw-activity-bar">
-            <button
-              className={`pw-activity-button ${
-                libraryOpen ? "active" : ""
-              }`}
-              onClick={() =>
-                setLibraryOpen((current) => !current)
-              }
-              title={
-                libraryOpen
-                  ? "Close Sound Library"
-                  : "Open Sound Library"
-              }
-              aria-label={
-                libraryOpen
-                  ? "Close Sound Library"
-                  : "Open Sound Library"
-              }
-              aria-pressed={libraryOpen}
-            >
-              <Library size={19} />
-            </button>
-
-            <div className="pw-activity-spacer" />
-
-            <button
-              className="pw-activity-button"
-              onClick={openBeatLab}
-              title="Open Beat Lab"
-              aria-label="Open Beat Lab"
-            >
-              <Music2 size={19} />
-            </button>
-
-            <button
-              className="pw-activity-button"
-              onClick={() =>
-                setLibraryOpen(true)
-              }
-              title="Browse sounds"
-              aria-label="Browse sounds"
-            >
-              <Headphones size={19} />
-            </button>
-          </aside>
-        </div>
-
-        <EditorDock
-          projectId={project.id}
-          bpm={bpm}
-          onBpmChange={publishBpmChange}
-          tracks={arrangement.tracks}
-          selectedTrackId={arrangement.selectedTrackId}
-          onTrackChange={updateTrack}
-          masterVolume={masterVolume}
-          onMasterVolumeChange={changeMasterVolume}
-        />
+          <EditorDock
+            projectId={project.id}
+            bpm={bpm}
+            onBpmChange={publishBpmChange}
+            tracks={arrangement.tracks}
+            selectedTrackId={arrangement.selectedTrackId}
+            onTrackChange={updateTrack}
+            masterVolume={masterVolume}
+            onMasterVolumeChange={changeMasterVolume}
+          />
         </>
       )}
 

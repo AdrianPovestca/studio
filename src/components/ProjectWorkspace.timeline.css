@@ -1,0 +1,57 @@
+
+/* =========================================================
+   STUDIO — ARRANGEMENT CLIP INTERACTIONS
+========================================================= */
+
+.pw-clip {
+  min-width: 24px !important;
+  box-sizing: border-box;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+}
+
+.pw-clip.dragging {
+  z-index: 30 !important;
+  cursor: grabbing !important;
+  opacity: 0.9;
+  box-shadow: 0 9px 24px rgba(0, 0, 0, 0.35);
+  outline: 2px solid rgba(220, 235, 222, 0.72);
+  outline-offset: 2px;
+}
+
+.pw-clip.compact {
+  min-width: 24px !important;
+  padding-left: 3px;
+  padding-right: 3px;
+  gap: 0;
+}
+
+.pw-clip.compact .pw-clip-title {
+  display: none;
+}
+
+.pw-clip.compact .pw-clip-actions {
+  display: none;
+}
+
+.pw-clip.compact .pw-waveform,
+.pw-clip.compact .pw-waveform-placeholder {
+  width: 100%;
+  height: 76px;
+}
+
+.pw-clip.compact .pw-clip-resize {
+  width: 6px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.pw-clip.compact .pw-clip-resize:hover {
+  background: rgba(255, 255, 255, 0.5);
+}
+
+.pw-track-lane {
+  user-select: none;
+  -webkit-user-select: none;
+}
