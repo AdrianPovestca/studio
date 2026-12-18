@@ -1,7 +1,5 @@
 
 
-https://github.com/user-attachments/assets/fd00c38d-c7d0-4480-bc2a-bb560130353a
-
 # Studio
 
 **A browser-based music production workspace for creating beats, arranging audio, and managing sounds.**
