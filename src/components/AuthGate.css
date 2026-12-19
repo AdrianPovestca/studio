@@ -1,0 +1,164 @@
+.auth-loading-screen,
+.auth-configuration-error {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+
+  padding: 24px;
+
+  color: #e7ebec;
+  background: #0d0f10;
+  font-family: "DM Sans", sans-serif;
+}
+
+.auth-loading-mark {
+  width: 46px;
+  height: 46px;
+
+  display: grid;
+  place-items: center;
+
+  margin-bottom: 7px;
+
+  color: #dce3e3;
+  background: #252c2e;
+  border: 1px solid #414b4e;
+  border-radius: 9px;
+}
+
+.auth-loading-screen strong {
+  font-family: Manrope, sans-serif;
+  font-size: 13px;
+  letter-spacing: 2px;
+}
+
+.auth-loading-screen > span {
+  color: #829094;
+  font-size: 11px;
+}
+
+.auth-configuration-error > div {
+  width: 100%;
+  max-width: 460px;
+  padding: 25px;
+
+  background: #171b1c;
+  border: 1px solid #493735;
+  border-radius: 8px;
+}
+
+.auth-configuration-error strong {
+  color: #e0aaa3;
+  font-size: 11px;
+  letter-spacing: 1px;
+}
+
+.auth-configuration-error p {
+  margin: 15px 0 8px;
+  color: #e7ebec;
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.auth-configuration-error span {
+  color: #859194;
+  font-size: 10px;
+}
+
+.auth-account-control {
+  position: fixed;
+  right: 17px;
+  bottom: 17px;
+  z-index: 100001;
+
+  font-family: "DM Sans", sans-serif;
+}
+
+.auth-account-trigger {
+  width: 39px;
+  height: 39px;
+
+  display: grid;
+  place-items: center;
+
+  color: #d7dfdf;
+  background: #202729;
+  border: 1px solid #4a5659;
+  border-radius: 50%;
+
+  box-shadow: 0 5px 18px rgba(0, 0, 0, .35);
+}
+
+.auth-account-trigger:hover {
+  color: #fff;
+  background: #303a3e;
+}
+
+.auth-account-menu {
+  position: absolute;
+  right: 0;
+  bottom: 49px;
+
+  width: 245px;
+  padding: 15px;
+
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+
+  background: #171d1f;
+  border: 1px solid #3b474a;
+  border-radius: 8px;
+
+  box-shadow: 0 12px 35px rgba(0, 0, 0, .42);
+}
+
+.auth-account-label {
+  color: #849195;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+}
+
+.auth-account-menu > strong {
+  color: #e4eaea;
+  font-size: 11px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.auth-account-menu > button {
+  min-height: 34px;
+
+  display: flex;
+  align-items: center;
+  gap: 9px;
+
+  margin-top: 4px;
+  padding: 0 10px;
+
+  color: #d9c0bd;
+  background: #292120;
+  border: 1px solid #4b3533;
+  border-radius: 5px;
+
+  font-size: 10px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.auth-account-menu > button:hover:not(:disabled) {
+  background: #382a28;
+}
+
+.auth-account-menu > button:disabled {
+  opacity: .55;
+  cursor: wait;
+}
