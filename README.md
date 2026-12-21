@@ -1,3 +1,5 @@
+
+
 # Studio
 
 **A browser-based music production workspace for creating beats, arranging audio, and managing sounds.**
@@ -18,7 +20,7 @@ An original 8-bar hip-hop beat created for Studio.
 
 **92 BPM · C minor**
 
-<!-- Insert the GitHub audio/video attachment here. -->
+https://github.com/user-attachments/assets/fd00c38d-c7d0-4480-bc2a-bb560130353a
 
 ## Built With
 
