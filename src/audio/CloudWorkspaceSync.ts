@@ -2,7 +2,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import {
   createStudioBackup,
-  restoreStudioBackup
+  restoreStudioBackup,
+  validateStudioBackup
 } from "./StudioBackup";
 
 import {
@@ -29,10 +30,6 @@ const BACKUP_FILENAME = "workspace.zip";
 
 const MAX_CLOUD_BACKUP_BYTES = 45 * 1024 * 1024;
 
-/*
- * Reserve additional space for ZIP headers and other
- * archive structures that are not included in the estimate.
- */
 const ZIP_STRUCTURE_RESERVE_BYTES = 64 * 1024;
 const ZIP_ENTRY_RESERVE_BYTES = 128;
 
@@ -52,6 +49,13 @@ const LOCAL_DATABASES = [
   "studio-sample-bank",
   "studio-piano-sampler"
 ];
+
+/*
+ * Blob objects are immutable. Once a specific backup Blob
+ * has passed complete validation, it is safe to reuse that
+ * validation result during the current application session.
+ */
+const validatedWorkspaceBackups = new WeakSet<Blob>();
 
 /* =========================================================
    INTERNAL HELPERS
@@ -111,10 +115,11 @@ function getLocalStudioStorageBytes(): number {
 }
 
 /**
- * Checks whether a Blob begins with a valid ZIP signature.
+ * Checks whether a Blob begins with a valid ZIP signature
+ * and is within the cloud backup size limit.
  *
- * The complete archive is validated separately by
- * StudioBackup during restoration.
+ * Complete archive validation is performed separately
+ * by validateWorkspaceBackup().
  */
 async function validateZipBlob(
   blob: Blob,
@@ -162,6 +167,42 @@ async function validateZipBlob(
       `${description} is not a valid ZIP archive.`
     );
   }
+}
+
+/* =========================================================
+   COMPLETE WORKSPACE BACKUP VALIDATION
+========================================================= */
+
+/**
+ * Validates the complete cloud backup before it can be
+ * restored or used to replace an existing workspace.
+ *
+ * Checks:
+ * - Cloud archive size.
+ * - ZIP signature.
+ * - Studio backup manifest.
+ * - Every ZIP entry.
+ * - Audio file sizes.
+ * - Missing and duplicate audio entries.
+ * - Project and Sample Pack metadata.
+ *
+ * Does not initialize Studio or write local data.
+ */
+export async function validateWorkspaceBackup(
+  backup: Blob
+): Promise<void> {
+  await validateZipBlob(
+    backup,
+    "The Studio backup"
+  );
+
+  if (validatedWorkspaceBackups.has(backup)) {
+    return;
+  }
+
+  await validateStudioBackup(backup);
+
+  validatedWorkspaceBackups.add(backup);
 }
 
 /* =========================================================
@@ -463,6 +504,8 @@ async function estimateCloudBackupSize(): Promise<{
  * user.
  *
  * Returns null when that user has not created a cloud backup.
+ *
+ * The complete archive is validated before it is returned.
  */
 export async function downloadWorkspaceBackup(
   supabase: SupabaseClient,
@@ -528,10 +571,11 @@ export async function downloadWorkspaceBackup(
     );
   }
 
-  await validateZipBlob(
-    data,
-    "The downloaded cloud backup"
-  );
+  /*
+   * Validate the complete archive before allowing the
+   * caller to use it for a workspace restore.
+   */
+  await validateWorkspaceBackup(data);
 
   return data;
 }
@@ -544,16 +588,24 @@ export async function downloadWorkspaceBackup(
  * Restores a downloaded workspace archive into local
  * Studio databases and localStorage.
  *
+ * IMPORTANT:
  * The caller must ensure that the current local workspace
- * belongs to the authenticated user before restoration.
+ * is empty or has already been cleared before restoration.
+ *
+ * If restoration fails after writing data, the partial
+ * workspace is removed while the caller's workspace lock
+ * is still held.
+ *
+ * Validation failures happen before any local cleanup.
  */
 export async function restoreWorkspaceBackup(
   backup: Blob
 ): Promise<void> {
-  await validateZipBlob(
-    backup,
-    "The Studio backup"
-  );
+  /*
+   * This must happen before restoration starts.
+   * An invalid backup must never trigger local cleanup.
+   */
+  await validateWorkspaceBackup(backup);
 
   const file = new File(
     [backup],
@@ -564,7 +616,52 @@ export async function restoreWorkspaceBackup(
     }
   );
 
-  await restoreStudioBackup(file);
+  try {
+    await restoreStudioBackup(file);
+  } catch (restoreError) {
+    const originalMessage =
+      restoreError instanceof Error
+        ? restoreError.message
+        : "An unknown restore error occurred.";
+
+    /*
+     * Studio may have registered some audio assets before
+     * a later restore operation failed.
+     *
+     * All current AuthGate callers restore only into an
+     * empty or explicitly cleared workspace. Remove those
+     * partial results so the app cannot open an inconsistent
+     * workspace.
+     */
+    try {
+      await clearLocalStudioWorkspace();
+    } catch (cleanupError) {
+      const cleanupMessage =
+        cleanupError instanceof Error
+          ? cleanupError.message
+          : "Unknown cleanup error.";
+
+      throw new Error(
+        [
+          `Studio backup restoration failed: ${originalMessage}`,
+          "",
+          "Studio also encountered a problem while removing partially restored data.",
+          cleanupMessage,
+          "",
+          "Do not continue using this workspace until it has been checked."
+        ].join("\n")
+      );
+    }
+
+    throw new Error(
+      [
+        `Studio backup restoration failed: ${originalMessage}`,
+        "",
+        "Partially restored local workspace data was removed.",
+        "The original cloud backup was not changed."
+      ].join("\n")
+    );
+  }
 }
 
 /* =========================================================
@@ -631,13 +728,13 @@ export async function uploadWorkspaceBackup(
   const backup = await createStudioBackup();
 
   /*
-   * Validate the real result as well.
+   * Validate the complete generated archive.
    * The estimate is intentionally not treated as exact.
+   *
+   * This also marks the immutable Blob as validated so
+   * sign-out recovery can safely reuse it in this session.
    */
-  await validateZipBlob(
-    backup,
-    "The generated Studio backup"
-  );
+  await validateWorkspaceBackup(backup);
 
   const { error } = await supabase.storage
     .from(BUCKET_NAME)

@@ -33,7 +33,8 @@ import {
   runWithWorkspaceLock,
   setLastWorkspaceSync,
   setLocalWorkspaceOwner,
-  uploadWorkspaceBackup
+  uploadWorkspaceBackup,
+  validateWorkspaceBackup
 } from "../audio/CloudWorkspaceSync";
 
 import "./AuthGate.css";
@@ -1183,6 +1184,28 @@ export default function AuthGate() {
           generation
         );
 
+        /*
+         * CRITICAL SAFETY CHECK:
+         * Validate the complete cloud archive before deleting
+         * any local workspace databases or project data.
+         */
+        if (cloudBackup) {
+          await validateWorkspaceBackup(cloudBackup);
+
+          /*
+           * The active account may have changed while the
+           * backup was being validated.
+           */
+          assertCurrentSession(
+            authenticatedUserId,
+            generation
+          );
+        }
+
+        /*
+         * The backup is now fully validated.
+         * It is safe to clear the old local workspace.
+         */
         await clearLocalStudioWorkspace();
 
         assertCurrentSession(
@@ -1397,6 +1420,18 @@ export default function AuthGate() {
             generation
           );
 
+          /*
+           * The uploaded backup has already been validated
+           * by uploadWorkspaceBackup(). Validate it again
+           * before deleting the local workspace.
+           */
+          await validateWorkspaceBackup(uploadedBackup);
+
+          assertCurrentSession(
+            authenticatedUserId,
+            generation
+          );
+
           await clearLocalStudioWorkspace();
 
           /*
@@ -1450,9 +1485,22 @@ export default function AuthGate() {
 
       let recoveryError = "";
 
-      if (backup) {
+      const recoveryBackup = backup;
+
+      if (recoveryBackup) {
         try {
           await runWorkspaceExclusive(async () => {
+            assertCurrentSession(
+              authenticatedUserId,
+              generation
+            );
+
+            /*
+             * Validate the recovery archive before clearing
+             * anything from the current local workspace.
+             */
+            await validateWorkspaceBackup(recoveryBackup);
+
             assertCurrentSession(
               authenticatedUserId,
               generation
@@ -1464,7 +1512,9 @@ export default function AuthGate() {
              */
             await clearLocalStudioWorkspace();
 
-            await restoreWorkspaceBackup(backup!);
+            await restoreWorkspaceBackup(
+              recoveryBackup
+            );
 
             setLocalWorkspaceOwner(
               authenticatedUserId

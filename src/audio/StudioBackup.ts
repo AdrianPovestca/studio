@@ -1,11 +1,18 @@
 /* =========================================================
    STUDIO — BACKUP & RESTORE
-   Exports and restores projects, audio assets, mappings,
-   Sample Packs and project-local storage.
 
-   Restore uses two passes:
-   1. Validate the complete ZIP without writing local data.
-   2. Register audio and restore metadata only after validation.
+   Exports and restores:
+   - Audio assets
+   - Beat Lab mappings
+   - Piano Sampler mappings
+   - Sample Packs
+   - Projects
+   - Project-local storage
+
+   Restore process:
+   PASS 1: Validate the complete archive without writing data.
+   PASS 2: Initialize Studio and restore validated audio.
+   PASS 3: Restore mappings, Sample Packs and project data.
 ========================================================= */
 
 import {
@@ -95,18 +102,16 @@ type StudioBackupManifest = {
   localStorage: LocalStorageBackupEntry[];
 };
 
-type ManifestReference = {
-  current: StudioBackupManifest | null;
-};
-
 type ArchivePassMode = "validate" | "restore";
 
 type ArchivePassResult = {
   manifest: StudioBackupManifest;
   assetIdMap: Map<string, string>;
+
   registered: number;
   created: number;
   reused: number;
+
   totalAudioBytes: number;
 };
 
@@ -135,6 +140,9 @@ const MAX_LOCAL_STORAGE_ENTRIES = 10_000;
 const MAX_SAMPLE_PACKS = 10_000;
 const MAX_SAMPLE_PACK_ITEMS = 2_000;
 const MAX_TOTAL_SAMPLE_PACK_ITEMS = 100_000;
+
+const MAX_STORAGE_KEY_LENGTH = 1_024;
+const MAX_STORAGE_VALUE_BYTES = 64 * 1024 * 1024;
 
 const PROJECT_REGISTRY_KEY = "studio-projects";
 
@@ -245,6 +253,82 @@ function isValidVelocityRange(
   );
 }
 
+function getUtf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+function concatenateChunks(
+  chunks: Uint8Array[],
+  totalBytes: number
+): Uint8Array {
+  const result = new Uint8Array(totalBytes);
+
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return result;
+}
+
+/* =========================================================
+   PROJECT REGISTRY VALIDATION
+========================================================= */
+
+function parseProjectRegistry(
+  raw: string | null,
+  source: string
+): Record<string, unknown>[] {
+  if (raw === null || raw === "") {
+    return [];
+  }
+
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(
+      `${source} contains invalid project registry data.`
+    );
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      `${source} project registry is not a valid array.`
+    );
+  }
+
+  const projects: Record<string, unknown>[] = [];
+
+  const projectIds = new Set<string>();
+
+  for (const project of parsed) {
+    if (
+      !isRecord(project) ||
+      typeof project.id !== "string" ||
+      !project.id.trim()
+    ) {
+      throw new Error(
+        `${source} contains a project without a valid ID.`
+      );
+    }
+
+    if (projectIds.has(project.id)) {
+      throw new Error(
+        `${source} contains duplicate project IDs.`
+      );
+    }
+
+    projectIds.add(project.id);
+    projects.push(project);
+  }
+
+  return projects;
+}
+
 /* =========================================================
    LOCAL STORAGE EXPORT
 ========================================================= */
@@ -290,57 +374,6 @@ function readStudioLocalStorage(): LocalStorageBackupEntry[] {
   }
 
   return entries;
-}
-
-/* =========================================================
-   ZIP STREAM WRITER
-========================================================= */
-
-async function addBlobToZip(
-  zip: Zip,
-  path: string,
-  blob: Blob
-): Promise<void> {
-  const entry = new ZipPassThrough(path);
-
-  zip.add(entry);
-
-  if (typeof blob.stream !== "function") {
-    const buffer = new Uint8Array(
-      await blob.arrayBuffer()
-    );
-
-    entry.push(buffer, true);
-
-    return;
-  }
-
-  const reader = blob.stream().getReader();
-
-  try {
-    while (true) {
-      const result = await reader.read();
-
-      if (result.done) {
-        entry.push(new Uint8Array(0), true);
-        break;
-      }
-
-      if (result.value) {
-        entry.push(result.value);
-      }
-    }
-  } catch (error) {
-    try {
-      await reader.cancel();
-    } catch {
-      // The source stream may already be closed.
-    }
-
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
 }
 
 /* =========================================================
@@ -407,6 +440,8 @@ function validateManifest(
   const assetIds = new Set<string>();
   const assetPaths = new Set<string>();
 
+  const assetSizes = new Map<string, number>();
+
   let declaredAudioBytes = 0;
 
   /* -------------------------
@@ -418,9 +453,11 @@ function validateManifest(
       !isRecord(asset) ||
       !isNonEmptyString(asset.id, 256) ||
       !isNonEmptyString(asset.name, 500) ||
-      !isNonEmptyString(asset.type, 255) ||
+      typeof asset.type !== "string" ||
+      asset.type.length > 255 ||
       !isSafeNonNegativeInteger(asset.size) ||
-      !isNonEmptyString(asset.category, 100) ||
+      typeof asset.category !== "string" ||
+      asset.category.length > 100 ||
       typeof asset.favorite !== "boolean" ||
       !isNonEmptyString(asset.createdAt, 100) ||
       !isNonEmptyString(asset.path, 100)
@@ -461,11 +498,14 @@ function validateManifest(
 
     assetIds.add(asset.id);
     assetPaths.add(asset.path);
+    assetSizes.set(asset.id, asset.size);
   }
 
   /* -------------------------
      BEAT LAB MAPPINGS
   ------------------------- */
+
+  const drumMappingIds = new Set<string>();
 
   for (const mapping of value.drumMappings) {
     if (
@@ -473,7 +513,8 @@ function validateManifest(
       !isNonEmptyString(mapping.id, 256) ||
       !isNonEmptyString(mapping.assetId, 256) ||
       !isNonEmptyString(mapping.name, 500) ||
-      !isNonEmptyString(mapping.mimeType, 255) ||
+      typeof mapping.mimeType !== "string" ||
+      mapping.mimeType.length > 255 ||
       !isSafeNonNegativeInteger(mapping.size) ||
       !isValidVelocityRange(
         mapping.velocityMin,
@@ -490,9 +531,25 @@ function validateManifest(
       );
     }
 
+    if (drumMappingIds.has(mapping.id)) {
+      throw new Error(
+        "The backup contains duplicate Beat Lab mapping IDs."
+      );
+    }
+
+    drumMappingIds.add(mapping.id);
+
     if (!assetIds.has(mapping.assetId)) {
       throw new Error(
         `Beat Lab mapping "${mapping.name}" refers to an audio asset that is not present in the backup.`
+      );
+    }
+
+    if (
+      assetSizes.get(mapping.assetId) !== mapping.size
+    ) {
+      throw new Error(
+        `Beat Lab mapping "${mapping.name}" has inconsistent audio size metadata.`
       );
     }
   }
@@ -501,13 +558,16 @@ function validateManifest(
      PIANO SAMPLER MAPPINGS
   ------------------------- */
 
+  const pianoMappingIds = new Set<string>();
+
   for (const mapping of value.pianoMappings) {
     if (
       !isRecord(mapping) ||
       !isNonEmptyString(mapping.id, 256) ||
       !isNonEmptyString(mapping.assetId, 256) ||
       !isNonEmptyString(mapping.name, 500) ||
-      !isNonEmptyString(mapping.mimeType, 255) ||
+      typeof mapping.mimeType !== "string" ||
+      mapping.mimeType.length > 255 ||
       !isSafeNonNegativeInteger(mapping.size) ||
       !isValidVelocityRange(
         mapping.velocityMin,
@@ -525,9 +585,25 @@ function validateManifest(
       );
     }
 
+    if (pianoMappingIds.has(mapping.id)) {
+      throw new Error(
+        "The backup contains duplicate Piano Sampler mapping IDs."
+      );
+    }
+
+    pianoMappingIds.add(mapping.id);
+
     if (!assetIds.has(mapping.assetId)) {
       throw new Error(
         `Piano mapping "${mapping.name}" refers to an audio asset that is not present in the backup.`
+      );
+    }
+
+    if (
+      assetSizes.get(mapping.assetId) !== mapping.size
+    ) {
+      throw new Error(
+        `Piano mapping "${mapping.name}" has inconsistent audio size metadata.`
       );
     }
   }
@@ -598,7 +674,8 @@ function validateManifest(
         !isNonEmptyString(item.name, 500) ||
         typeof item.sourcePath !== "string" ||
         item.sourcePath.length > 2_000 ||
-        !isNonEmptyString(item.mimeType, 255) ||
+        typeof item.mimeType !== "string" ||
+        item.mimeType.length > 255 ||
         !isSafeNonNegativeInteger(item.size) ||
         typeof item.category !== "string" ||
         !VALID_SAMPLE_CATEGORIES.has(
@@ -613,6 +690,14 @@ function validateManifest(
       if (!assetIds.has(item.assetId)) {
         throw new Error(
           `Sample Pack "${pack.name}" refers to an audio asset that is not present in the backup.`
+        );
+      }
+
+      if (
+        assetSizes.get(item.assetId) !== item.size
+      ) {
+        throw new Error(
+          `Sample Pack "${pack.name}" contains an item with inconsistent audio size metadata.`
         );
       }
 
@@ -638,10 +723,15 @@ function validateManifest(
 
   const localStorageKeys = new Set<string>();
 
+  let totalLocalStorageBytes = 0;
+
   for (const entry of value.localStorage) {
     if (
       !isRecord(entry) ||
-      !isNonEmptyString(entry.key, 1_024) ||
+      !isNonEmptyString(
+        entry.key,
+        MAX_STORAGE_KEY_LENGTH
+      ) ||
       !entry.key.startsWith("studio-") ||
       typeof entry.value !== "string"
     ) {
@@ -657,19 +747,86 @@ function validateManifest(
     }
 
     localStorageKeys.add(entry.key);
+
+    totalLocalStorageBytes +=
+      getUtf8ByteLength(entry.key) +
+      getUtf8ByteLength(entry.value);
+
+    if (
+      !Number.isSafeInteger(totalLocalStorageBytes) ||
+      totalLocalStorageBytes > MAX_STORAGE_VALUE_BYTES
+    ) {
+      throw new Error(
+        "The backup contains too much project storage data."
+      );
+    }
   }
 
-  const projectRegistry = value.localStorage.find(
-    (entry) =>
+  const backupRegistry = value.localStorage.find(
+    (entry: unknown) =>
       isRecord(entry) &&
       entry.key === PROJECT_REGISTRY_KEY
   );
 
-  if (projectRegistry && isRecord(projectRegistry)) {
+  if (
+    backupRegistry &&
+    isRecord(backupRegistry)
+  ) {
     parseProjectRegistry(
-      String(projectRegistry.value),
+      String(backupRegistry.value),
       "Backup"
     );
+  }
+}
+
+/* =========================================================
+   ZIP STREAM WRITER
+========================================================= */
+
+async function addBlobToZip(
+  zip: Zip,
+  path: string,
+  blob: Blob
+): Promise<void> {
+  const entry = new ZipPassThrough(path);
+
+  zip.add(entry);
+
+  if (typeof blob.stream !== "function") {
+    const buffer = new Uint8Array(
+      await blob.arrayBuffer()
+    );
+
+    entry.push(buffer, true);
+
+    return;
+  }
+
+  const reader = blob.stream().getReader();
+
+  try {
+    while (true) {
+      const result = await reader.read();
+
+      if (result.done) {
+        entry.push(new Uint8Array(0), true);
+        break;
+      }
+
+      if (result.value) {
+        entry.push(result.value);
+      }
+    }
+  } catch (error) {
+    try {
+      await reader.cancel();
+    } catch {
+      // The source stream may already be closed.
+    }
+
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -736,9 +893,7 @@ export async function createStudioBackup(
   };
 
   /*
-   * Validate the local data before creating an archive.
-   * This prevents exporting a backup that Studio itself
-   * would later reject.
+   * Do not export a backup that Studio itself would reject.
    */
   validateManifest(manifest);
 
@@ -746,7 +901,9 @@ export async function createStudioBackup(
     JSON.stringify(manifest)
   );
 
-  if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
+  if (
+    manifestBytes.byteLength > MAX_MANIFEST_BYTES
+  ) {
     throw new Error(
       "The Studio project manifest is too large to export safely."
     );
@@ -784,7 +941,9 @@ export async function createStudioBackup(
         }
 
         if (data && data.byteLength > 0) {
-          const copy = new Uint8Array(data.byteLength);
+          const copy = new Uint8Array(
+            data.byteLength
+          );
 
           copy.set(data);
 
@@ -896,7 +1055,7 @@ export async function createStudioBackup(
     try {
       zip.terminate();
     } catch {
-      // ZIP stream may already be terminated.
+      // The ZIP stream may already be terminated.
     }
 
     throw error;
@@ -904,92 +1063,130 @@ export async function createStudioBackup(
 }
 
 /* =========================================================
-   BYTE HELPERS
+   ZIP SIGNATURE VALIDATION
 ========================================================= */
 
-function concatenateChunks(
-  chunks: Uint8Array[],
-  totalBytes: number
-): Uint8Array {
-  const result = new Uint8Array(totalBytes);
-
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.byteLength;
+async function validateZipSignature(
+  archive: Blob
+): Promise<void> {
+  if (!archive || archive.size === 0) {
+    throw new Error(
+      "The selected backup file is empty."
+    );
   }
 
-  return result;
+  if (
+    archive.size > MAX_BACKUP_ARCHIVE_BYTES
+  ) {
+    throw new Error(
+      "The selected backup archive is larger than Studio's supported backup limit."
+    );
+  }
+
+  const header = new Uint8Array(
+    await archive.slice(0, 4).arrayBuffer()
+  );
+
+  const validSignature =
+    header.length === 4 &&
+    header[0] === 0x50 &&
+    header[1] === 0x4b &&
+    (
+      (
+        header[2] === 0x03 &&
+        header[3] === 0x04
+      ) ||
+      (
+        header[2] === 0x05 &&
+        header[3] === 0x06
+      ) ||
+      (
+        header[2] === 0x07 &&
+        header[3] === 0x08
+      )
+    );
+
+  if (!validSignature) {
+    throw new Error(
+      "The selected file does not have a valid ZIP signature."
+    );
+  }
 }
 
 /* =========================================================
-   PROJECT REGISTRY VALIDATION
+   PROJECT LOCAL STORAGE PREFLIGHT
 ========================================================= */
 
-function parseProjectRegistry(
-  raw: string | null,
-  source: string
-): Record<string, unknown>[] {
-  if (raw === null || raw === "") {
-    return [];
+/**
+ * Checks the current local project registry before the
+ * restore process starts writing audio assets.
+ */
+function validateLocalProjectRestoreTarget(
+  backupEntries: LocalStorageBackupEntry[]
+): void {
+  if (typeof localStorage === "undefined") {
+    throw new Error(
+      "Local storage is unavailable. Project data cannot be restored."
+    );
   }
-
-  let parsed: unknown;
 
   try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error(
-      `${source} contains invalid project registry data.`
+    parseProjectRegistry(
+      localStorage.getItem(PROJECT_REGISTRY_KEY),
+      "Current Studio"
     );
-  }
 
-  if (!Array.isArray(parsed)) {
-    throw new Error(
-      `${source} project registry is not a valid array.`
+    const backupRegistry = backupEntries.find(
+      (entry) =>
+        entry.key === PROJECT_REGISTRY_KEY
     );
-  }
 
-  const projects: Record<string, unknown>[] = [];
-
-  for (const project of parsed) {
-    if (
-      !isRecord(project) ||
-      typeof project.id !== "string" ||
-      !project.id.trim()
-    ) {
-      throw new Error(
-        `${source} contains a project without a valid ID.`
+    if (backupRegistry) {
+      parseProjectRegistry(
+        backupRegistry.value,
+        "Backup"
       );
     }
-
-    projects.push(project);
+  } catch (error) {
+    throw new Error(
+      `Project restore preflight failed: ${toError(error).message}`
+    );
   }
-
-  return projects;
 }
 
 /* =========================================================
    ARCHIVE STREAM PROCESSOR
 ========================================================= */
 
+/**
+ * Processes a backup archive in one of two modes:
+ *
+ * validate:
+ * - Reads the complete manifest.
+ * - Checks every ZIP entry.
+ * - Checks every audio size.
+ * - Checks duplicate and missing entries.
+ * - Does not write audio or project data.
+ *
+ * restore:
+ * - Performs the same structural checks again.
+ * - Registers validated audio assets.
+ * - Builds the old-to-new asset ID map.
+ */
 async function processBackupArchivePass(
-  archive: File,
+  archive: Blob,
   mode: ArchivePassMode,
   onProgress?: (
     progress: StudioBackupProgress
   ) => void
 ): Promise<ArchivePassResult> {
-  const manifestRef: ManifestReference = {
-    current: null
-  };
-
   const assetsByPath = new Map<string, BackupAsset>();
 
   const seenPaths = new Set<string>();
 
   const assetIdMap = new Map<string, string>();
+
+  let manifest: StudioBackupManifest | null = null;
 
   let streamFailure: Error | null = null;
 
@@ -1012,7 +1209,9 @@ async function processBackupArchivePass(
       return;
     }
 
-    if (archiveEntryCount > MAX_ARCHIVE_ENTRIES) {
+    if (
+      archiveEntryCount > MAX_ARCHIVE_ENTRIES
+    ) {
       streamFailure = new Error(
         "The backup contains too many ZIP entries."
       );
@@ -1085,7 +1284,7 @@ async function processBackupArchivePass(
 
             validateManifest(parsed);
 
-            manifestRef.current = parsed;
+            manifest = parsed;
 
             assetsByPath.clear();
 
@@ -1111,8 +1310,6 @@ async function processBackupArchivePass(
     /* -------------------------
        ALL OTHER ENTRIES
     ------------------------- */
-
-    const manifest = manifestRef.current;
 
     if (!manifest) {
       streamFailure = new Error(
@@ -1197,13 +1394,22 @@ async function processBackupArchivePass(
           return;
         }
 
+        /*
+         * Validation mode counts bytes without keeping
+         * entire audio files in memory.
+         *
+         * Restore mode needs the chunks to create a Blob
+         * for StudioLibrary registration.
+         */
         if (mode === "restore") {
           chunks.push(data);
         }
       }
 
       if (final) {
-        if (currentAssetBytes !== metadata.size) {
+        if (
+          currentAssetBytes !== metadata.size
+        ) {
           streamFailure = new Error(
             `Audio file "${metadata.name}" has an unexpected size.`
           );
@@ -1249,18 +1455,17 @@ async function processBackupArchivePass(
                 reused++;
               }
 
-              const completedManifest =
-                manifestRef.current;
+              const currentManifest = manifest;
 
               reportProgress(onProgress, {
                 phase: "restore",
                 message: `Restoring audio: ${metadata.name}`,
                 current: registered,
                 total:
-                  completedManifest?.assets.length || 0,
+                  currentManifest?.assets.length || 0,
                 percent: clampPercent(
                   registered,
-                  completedManifest?.assets.length || 0
+                  currentManifest?.assets.length || 0
                 )
               });
             });
@@ -1291,8 +1496,8 @@ async function processBackupArchivePass(
       unzipper.push(chunk, result.done);
 
       /*
-       * Wait for storage registration before reading
-       * another archive chunk in restore mode.
+       * In restore mode, do not continue reading the archive
+       * while a previous audio registration is still running.
        */
       await registrationQueue;
 
@@ -1313,7 +1518,10 @@ async function processBackupArchivePass(
       // The source stream may already be closed.
     }
 
-    if (mode === "restore" && registered > 0) {
+    if (
+      mode === "restore" &&
+      registered > 0
+    ) {
       throw new Error(
         [
           `Could not restore the Studio backup: ${toError(error).message}`,
@@ -1335,16 +1543,24 @@ async function processBackupArchivePass(
     throw streamFailure;
   }
 
-  const completedManifest = manifestRef.current;
-
-  if (!completedManifest) {
+  if (!manifest) {
     throw new Error(
       "The selected ZIP file is not a valid Studio backup."
     );
   }
 
+  /*
+   * TypeScript cannot reliably track assignments to
+   * "manifest" because it is assigned inside the ZIP
+   * stream callback above.
+   *
+   * The runtime check immediately above guarantees that
+   * the manifest exists before this point.
+   */
+  const validatedManifest = manifest as StudioBackupManifest;
+
   if (
-    seenPaths.size !== completedManifest.assets.length
+    seenPaths.size !== validatedManifest.assets.length
   ) {
     throw new Error(
       "The backup is incomplete. One or more audio files are missing."
@@ -1353,18 +1569,20 @@ async function processBackupArchivePass(
 
   let expectedAudioBytes = 0;
 
-  for (const asset of completedManifest.assets) {
+  for (const asset of validatedManifest.assets) {
     expectedAudioBytes += asset.size;
   }
 
-  if (totalAudioBytes !== expectedAudioBytes) {
+  if (
+    totalAudioBytes !== expectedAudioBytes
+  ) {
     throw new Error(
       "The backup contains an inconsistent total audio size."
     );
   }
 
   return {
-    manifest: completedManifest,
+    manifest: validatedManifest,
     assetIdMap,
     registered,
     created,
@@ -1374,11 +1592,32 @@ async function processBackupArchivePass(
 }
 
 /* =========================================================
-   READ AND RESTORE AUDIO ASSETS — TWO PASSES
+   PUBLIC BACKUP VALIDATION
+========================================================= */
+
+/**
+ * Validates a complete Studio backup without modifying
+ * local databases, localStorage or the audio library.
+ *
+ * Use this before clearing or replacing an existing workspace.
+ */
+export async function validateStudioBackup(
+  archive: Blob
+): Promise<void> {
+  await validateZipSignature(archive);
+
+  await processBackupArchivePass(
+    archive,
+    "validate"
+  );
+}
+
+/* =========================================================
+   RESTORE AUDIO ASSETS — TWO PASSES
 ========================================================= */
 
 async function readBackupAndRegisterAssets(
-  archive: File,
+  archive: Blob,
   onProgress?: (
     progress: StudioBackupProgress
   ) => void
@@ -1389,77 +1628,21 @@ async function readBackupAndRegisterAssets(
   created: number;
   reused: number;
 }> {
-  if (archive.size === 0) {
-    throw new Error(
-      "The selected backup file is empty."
-    );
-  }
-
-  if (archive.size > MAX_BACKUP_ARCHIVE_BYTES) {
-    throw new Error(
-      "The selected backup archive is larger than Studio's supported backup limit."
-    );
-  }
-
-  const header = new Uint8Array(
-    await archive.slice(0, 4).arrayBuffer()
-  );
-
-  const validZipSignature =
-    header.length === 4 &&
-    header[0] === 0x50 &&
-    header[1] === 0x4b &&
-    (
-      (
-        header[2] === 0x03 &&
-        header[3] === 0x04
-      ) ||
-      (
-        header[2] === 0x05 &&
-        header[3] === 0x06
-      ) ||
-      (
-        header[2] === 0x07 &&
-        header[3] === 0x08
-      )
-    );
-
-  if (!validZipSignature) {
-    throw new Error(
-      "The selected file does not have a valid ZIP signature."
-    );
-  }
-
   /*
    * PASS 1:
-   * Validate all ZIP entries, metadata and audio sizes.
-   * No audio assets, mappings, packs or projects are written.
+   * Validate the complete archive.
+   * No local library initialization or writes happen here.
    */
-  reportProgress(onProgress, {
-    phase: "restore",
-    message: "Validating the complete backup...",
-    current: 0,
-    total: 1,
-    percent: 0
-  });
-
-  const validation = await processBackupArchivePass(
-    archive,
-    "validate"
-  );
+  await validateStudioBackup(archive);
 
   /*
-   * PASS 2:
-   * The complete archive passed validation.
-   * Register audio assets and build the asset ID map.
+   * PASS 2 starts only after the complete archive passed
+   * validation.
+   *
+   * Library initialization may perform local migrations,
+   * so it deliberately happens after archive validation.
    */
-  reportProgress(onProgress, {
-    phase: "restore",
-    message: "Restoring validated audio assets...",
-    current: 0,
-    total: validation.manifest.assets.length,
-    percent: 0
-  });
+  await initializeStudioLibrary();
 
   const restored = await processBackupArchivePass(
     archive,
@@ -1503,7 +1686,9 @@ async function restoreInstrumentMappings(
   for (const mapping of drumMappings) {
     current++;
 
-    const assetId = assetIdMap.get(mapping.assetId);
+    const assetId = assetIdMap.get(
+      mapping.assetId
+    );
 
     if (!assetId) {
       warnings.push(
@@ -1546,7 +1731,9 @@ async function restoreInstrumentMappings(
   for (const mapping of pianoMappings) {
     current++;
 
-    const assetId = assetIdMap.get(mapping.assetId);
+    const assetId = assetIdMap.get(
+      mapping.assetId
+    );
 
     if (!assetId) {
       warnings.push(
@@ -1613,9 +1800,12 @@ function openPackDatabase(): Promise<IDBDatabase> {
           PACK_STORE_NAME
         )
       ) {
-        database.createObjectStore(PACK_STORE_NAME, {
-          keyPath: "id"
-        });
+        database.createObjectStore(
+          PACK_STORE_NAME,
+          {
+            keyPath: "id"
+          }
+        );
       }
     };
 
@@ -1912,6 +2102,37 @@ function remapAssetReferences(
 }
 
 /* =========================================================
+   PROJECT RESTORE PREFLIGHT
+========================================================= */
+
+function validateProjectRestoreTarget(
+  backupEntries: LocalStorageBackupEntry[]
+): void {
+  if (typeof localStorage === "undefined") {
+    throw new Error(
+      "Local storage is unavailable. Project data cannot be restored."
+    );
+  }
+
+  parseProjectRegistry(
+    localStorage.getItem(PROJECT_REGISTRY_KEY),
+    "Current Studio"
+  );
+
+  const backupRegistry = backupEntries.find(
+    (entry) =>
+      entry.key === PROJECT_REGISTRY_KEY
+  );
+
+  if (backupRegistry) {
+    parseProjectRegistry(
+      backupRegistry.value,
+      "Backup"
+    );
+  }
+}
+
+/* =========================================================
    PROJECT LOCAL STORAGE RESTORE
 ========================================================= */
 
@@ -1922,11 +2143,7 @@ function restoreProjectLocalStorage(
   projectsAdded: number;
   projectDataKeysAdded: number;
 } {
-  if (typeof localStorage === "undefined") {
-    throw new Error(
-      "Local storage is unavailable. Project data could not be restored."
-    );
-  }
+  validateProjectRestoreTarget(backupEntries);
 
   const backupRegistryEntry = backupEntries.find(
     (entry) =>
@@ -1987,9 +2204,12 @@ function restoreProjectLocalStorage(
     }
 
     /*
-     * Existing local values are never overwritten.
+     * Existing local values are not overwritten.
+     * Cloud restore is expected to run on an empty workspace.
      */
-    if (localStorage.getItem(entry.key) !== null) {
+    if (
+      localStorage.getItem(entry.key) !== null
+    ) {
       continue;
     }
 
@@ -2095,31 +2315,46 @@ export async function restoreStudioBackup(
     );
   }
 
-  if (
-    archive.size === 0 ||
-    archive.size > MAX_BACKUP_ARCHIVE_BYTES
-  ) {
-    throw new Error(
-      "The selected backup file is empty or larger than Studio's supported archive limit."
-    );
-  }
+  /*
+   * Validate the complete archive before initializing
+   * Studio or making any local changes.
+   */
+  await validateStudioBackup(archive);
+
+  /*
+   * The local project registry is also checked before
+   * the first audio asset is registered.
+   */
+  const validation = await processBackupArchivePass(
+    archive,
+    "validate"
+  );
+
+  validateProjectRestoreTarget(
+    validation.manifest.localStorage
+  );
 
   reportProgress(onProgress, {
     phase: "restore",
-    message: "Checking Studio backup...",
+    message: "Backup validated. Preparing Studio...",
     current: 0,
     total: 1,
     percent: 0
   });
 
+  /*
+   * Library initialization can perform local migrations.
+   * It is intentionally delayed until after ZIP validation.
+   */
   await initializeStudioLibrary();
 
   /*
-   * The complete archive is validated before this function
-   * writes any audio, mapping, pack or project data.
+   * Register audio assets only after both archive and
+   * project restore preflight checks have passed.
    */
-  const restored = await readBackupAndRegisterAssets(
+  const restored = await processBackupArchivePass(
     archive,
+    "restore",
     onProgress
   );
 
